@@ -1,8 +1,139 @@
 -- RecentChats.lua - Recent chats UI frame
 local addon = WhisperManager;
 
+function addon:SetupConversationList(frame, scrollFrame, scrollChild, rowStep, createRow, bindRow)
+    local items, rows = {}, {}
+    local firstVisible, lastVisible
+    frame.rows = rows
+
+    local function Render()
+        local height = scrollFrame:GetHeight()
+        if height <= 0 or not addon:CanChangeAddonFrame(scrollChild) then return end
+
+        local offset = scrollFrame:GetVerticalScroll()
+        local maxOffset = math.max(0, #items * rowStep - height)
+        if offset > maxOffset then
+            offset = maxOffset
+            scrollFrame:SetVerticalScroll(offset)
+        end
+
+        local first = math.floor(offset / rowStep) + 1
+        local last = math.min(#items, math.ceil((offset + height) / rowStep))
+        if first == firstVisible and last == lastVisible then return end
+        firstVisible, lastVisible = first, last
+
+        local visibleCount = last - first + 1
+        for slot = 1, visibleCount do
+            local index = first + slot - 1
+            local row = rows[slot]
+            if not row then
+                row = createRow(scrollChild)
+                rows[slot] = row
+            end
+            row.conversation = items[index]
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", 0, -(index - 1) * rowStep)
+            bindRow(row, items[index], index)
+            row:Show()
+        end
+        for slot = visibleCount + 1, #rows do
+            rows[slot].conversation = nil
+            rows[slot]:Hide()
+        end
+    end
+
+    -- Preserve the native scrollbar and rebind rows after scroll or layout changes.
+    scrollFrame:HookScript("OnVerticalScroll", Render)
+    scrollFrame:HookScript("OnSizeChanged", Render)
+    scrollFrame:HookScript("OnShow", Render)
+    frame.SetConversationListItems = function(results, resetScroll)
+        items = results
+        firstVisible, lastVisible = nil, nil
+        if resetScroll and scrollFrame:GetVerticalScroll() ~= 0 then
+            scrollFrame:SetVerticalScroll(0)
+        end
+        scrollChild:SetHeight(math.max(#items * rowStep, 1))
+        Render()
+    end
+end
+
+local function OpenRecentChat(row, button)
+    local chat = row.conversation
+    if not chat then return end
+    if button == "RightButton" then
+        local newState = not addon:IsChatAutoHidden(chat.playerKey)
+        addon:SetChatAutoHidden(chat.playerKey, newState)
+        local name = addon:EscapeWhisperText(chat.displayName or "Unknown")
+        if newState then
+            addon:Print("|cffffff00Auto-hide enabled|r for " .. name .. ".")
+        else
+            addon:Print("|cff00ff00Auto-hide disabled|r for " .. name .. ".")
+        end
+        return
+    end
+
+    addon:DebugMessage("[RecentChats] Click handler called for playerKey:", chat.playerKey)
+
+    addon:MarkChatAsRead(chat.playerKey)
+
+    local ok, opened = pcall(function()
+        if not chat.isBNet then
+            return addon:OpenConversation(chat.playerKey)
+        end
+        local battleTag = chat.playerKey:match("bnet_(.+)")
+        if not battleTag then return false end
+        local friendCount = BNGetNumFriends()
+        for i = 1, friendCount do
+            local accountInfo = C_BattleNet.GetFriendAccountInfo(i)
+            if accountInfo and not addon:IsSecretValue(accountInfo.battleTag)
+                and not addon:IsSecretValue(accountInfo.bnetAccountID) and accountInfo.battleTag == battleTag then
+                return addon:OpenBNetConversation(accountInfo.bnetAccountID, chat.displayName)
+            end
+        end
+        addon:Print("|cffff8800BattleNet friend not found. They may have been removed from your friends list.|r")
+        return false
+    end)
+
+    if not ok then
+        addon:Print("|cffff0000Error opening conversation: " .. tostring(opened) .. "|r")
+    end
+    if opened or not ok then
+        addon.recentChatsFrame:Hide()
+    end
+end
+
+local function CreateRecentChatRow(parent)
+    local row = CreateFrame("Button", nil, parent)
+    row:SetSize(260, 40)
+    row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    row.bg = row:CreateTexture(nil, "BACKGROUND")
+    row.bg:SetAllPoints()
+    row.highlight = row:CreateTexture(nil, "HIGHLIGHT")
+    row.highlight:SetAllPoints()
+    row.unreadIndicator = row:CreateTexture(nil, "OVERLAY")
+    row.unreadIndicator:SetPoint("LEFT", 0, 0)
+    row.unreadIndicator:SetSize(4, 40)
+    row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    row.nameText:SetPoint("TOPLEFT", 10, -5)
+    row.nameText:SetJustifyH("LEFT")
+    row.timeText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    row.timeText:SetPoint("BOTTOMLEFT", 10, 5)
+    row.timeText:SetTextColor(0.7, 0.7, 0.7)
+    row:SetScript("OnClick", OpenRecentChat)
+    return row
+end
+
+local function BindRecentChatRow(row, chat, index)
+    local unread = chat.isRead == false and not chat.autoHideWindow
+    row.nameText:SetText(addon:EscapeWhisperText(chat.displayName or "Unknown"))
+    row.timeText:SetText(addon.GetTimeAgo(chat.lastMessageTime))
+    row.unreadIndicator:SetShown(unread)
+    addon:StyleThemeRow(row, index, unread, chat.autoHideWindow)
+end
+
 function addon:CreateRecentChatsFrame()
-    local frame = CreateFrame("Frame", "WhisperManager_RecentChats", addon:GetOverlayParent(), "BackdropTemplate")
+    local frame = CreateFrame("Frame", "WhisperManager_RecentChatsFrame", addon:GetOverlayParent(),
+        "BackdropTemplate,WhisperManager_KeyboardInputTemplate")
     frame:SetSize(300, 400)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("DIALOG")
@@ -34,13 +165,11 @@ function addon:CreateRecentChatsFrame()
         addon:EnsureFrameOverlay(self)
     end)
     
-    -- ESC key handling - don't use UISpecialFrames to avoid conflicts
     frame:SetScript("OnKeyDown", function(self, key)
         if key == "ESCAPE" then
             self:Hide()
         end
     end)
-    frame:SetPropagateKeyboardInput(true)
     
     -- Title
     frame.title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
@@ -63,7 +192,7 @@ function addon:CreateRecentChatsFrame()
     frame.searchLabel:SetPoint("LEFT", frame.searchBox, "RIGHT", 8, 0)
     frame.searchLabel:SetText("Search")
 
-    -- Session-only toggle: show all history entries (can be heavy on very large histories)
+    -- Session-only toggle for older conversations.
     if addon.__recentChatsShowAll == nil then
         addon.__recentChatsShowAll = false
     end
@@ -77,14 +206,13 @@ function addon:CreateRecentChatsFrame()
         addon:RefreshRecentChats()
     end)
     frame.showAllCheckbox:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Show All")
-        GameTooltip:AddLine("When unchecked: only last 7 days are shown.", 0.8, 0.8, 0.8, true)
-        GameTooltip:AddLine("Warning: enabling this may cause lag or crashes on very large histories.", 1.0, 0.3, 0.3, true)
-        GameTooltip:Show()
+        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {
+            {"Show All"},
+            {"When unchecked: only last 7 days are shown.", 0.8, 0.8, 0.8, true},
+        })
     end)
     frame.showAllCheckbox:SetScript("OnLeave", function(self)
-        GameTooltip:Hide()
+        addon:HideAddonTooltip()
     end)
 
     frame.showAllLabel = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -125,6 +253,7 @@ function addon:CreateRecentChatsFrame()
     frame.scrollChild = CreateFrame("Frame", nil, frame.scrollFrame)
     frame.scrollChild:SetSize(260, 1)
     frame.scrollFrame:SetScrollChild(frame.scrollChild)
+    addon:SetupConversationList(frame, frame.scrollFrame, frame.scrollChild, 45, CreateRecentChatRow, BindRecentChatRow)
     
     -- Enable mouse wheel scrolling for recent chats
     frame.scrollFrame:EnableMouseWheel(true)
@@ -148,17 +277,13 @@ function addon:CreateRecentChatsFrame()
 end
 
 function addon:RefreshRecentChats()
-    if not addon.recentChatsFrame then return end
-    local scrollChild = addon.recentChatsFrame.scrollChild
-    if not scrollChild then return end
-    if not self:CanChangeAddonFrame(addon.recentChatsFrame) or not self:CanChangeAddonFrame(scrollChild) then
+    local frame = self.recentChatsFrame
+    if not frame then return end
+    local scrollChild = frame.scrollChild
+    if not self:CanChangeAddonFrame(frame) or not self:CanChangeAddonFrame(scrollChild) then
         self:QueueWindowAction("recent-chats", function() self:RefreshRecentChats() end)
         return
     end
-    
-    local rows = addon.recentChatsFrame.rows or {}
-    addon.recentChatsFrame.rows = rows
-    for _, row in ipairs(rows) do row:Hide() end
 
     if not WhisperManager_RecentChats then
         WhisperManager_RecentChats = {}
@@ -206,14 +331,10 @@ function addon:RefreshRecentChats()
         end
     end
 
-    local filterText = ""
-    if addon.recentChatsFrame and addon.recentChatsFrame.searchBox then
-        filterText = addon.recentChatsFrame.searchBox:GetText() or ""
-    end
-    filterText = filterText:lower()
+    local filterText = (frame.searchBox:GetText() or ""):lower()
 
     local showAll = addon.__recentChatsShowAll == true
-    local cutoffTime = time() - (7 * 24 * 60 * 60)
+    local cutoffTime = self:GetHistoryTime() - (7 * 24 * 60 * 60)
 
     local chats = {}
     for _, chat in pairs(chatsByKey) do
@@ -226,100 +347,12 @@ function addon:RefreshRecentChats()
     
     -- Sort by most recent first
     table.sort(chats, function(a, b)
+        if a.lastMessageTime == b.lastMessageTime then return a.playerKey < b.playerKey end
         return a.lastMessageTime > b.lastMessageTime
     end)
     
-    -- Reuse row frames and their regions across message/search refreshes.
-    local yOffset = 0
-    for i, chat in ipairs(chats) do
-        local btn = rows[i]
-        if not btn then
-            btn = CreateFrame("Button", nil, scrollChild)
-            rows[i] = btn
-            btn:SetSize(260, 40)
-            btn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-            btn.bg = btn:CreateTexture(nil, "BACKGROUND")
-            btn.bg:SetAllPoints()
-            btn.highlight = btn:CreateTexture(nil, "HIGHLIGHT")
-            btn.highlight:SetAllPoints()
-            btn.unreadIndicator = btn:CreateTexture(nil, "OVERLAY")
-            btn.unreadIndicator:SetPoint("LEFT", 0, 0)
-            btn.unreadIndicator:SetSize(4, 40)
-            btn.nameText = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-            btn.nameText:SetPoint("TOPLEFT", 10, -5)
-            btn.nameText:SetJustifyH("LEFT")
-            btn.timeText = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            btn.timeText:SetPoint("BOTTOMLEFT", 10, 5)
-            btn.timeText:SetTextColor(0.7, 0.7, 0.7)
-        end
-        btn:SetPoint("TOPLEFT", 0, -yOffset)
-        btn.nameText:SetText(chat.displayName or "Unknown")
-        btn.timeText:SetText(self.GetTimeAgo(chat.lastMessageTime))
-        btn.unreadIndicator:SetShown(chat.isRead == false and not chat.autoHideWindow)
-        addon:StyleThemeRow(btn, i, chat.isRead == false and not chat.autoHideWindow, chat.autoHideWindow)
-
-        -- Click to open
-        btn:SetScript("OnClick", function(_, button)
-            if button == "RightButton" then
-                local newState = not addon:IsChatAutoHidden(chat.playerKey)
-                addon:SetChatAutoHidden(chat.playerKey, newState)
-                if newState then
-                    addon:Print("|cffffff00Auto-hide enabled|r for " .. (chat.displayName or "Unknown") .. ".")
-                else
-                    addon:Print("|cff00ff00Auto-hide disabled|r for " .. (chat.displayName or "Unknown") .. ".")
-                end
-                return
-            end
-
-            addon:DebugMessage("[RecentChats] Click handler called for playerKey:", chat.playerKey)
-            
-            -- Mark as read immediately on click
-            addon:MarkChatAsRead(chat.playerKey)
-            
-            local success = false
-            local errorOccurred = false
-            
-            -- Wrap in pcall to catch any errors
-            local pcallSuccess, result = pcall(function()
-                if chat.isBNet then
-                    -- Extract BattleTag from key
-                    local battleTag = chat.playerKey:match("bnet_(.+)")
-                    if battleTag then
-                        -- Find the current BNet ID for this BattleTag
-                        local numBNetTotal, numBNetOnline = BNGetNumFriends()
-                        for i = 1, numBNetTotal do
-                            local accountInfo = C_BattleNet.GetFriendAccountInfo(i)
-                            if accountInfo and not addon:IsSecretValue(accountInfo.battleTag)
-                                and not addon:IsSecretValue(accountInfo.bnetAccountID) and accountInfo.battleTag == battleTag then
-                                return addon:OpenBNetConversation(accountInfo.bnetAccountID, chat.displayName)
-                            end
-                        end
-                        addon:Print("|cffff8800BattleNet friend not found. They may have been removed from your friends list.|r")
-                        return false
-                    end
-                else
-                    return addon:OpenConversation(chat.playerKey)
-                end
-                return false
-            end)
-            
-            if pcallSuccess then
-                success = result
-            else
-                errorOccurred = true
-                addon:Print("|cffff0000Error opening conversation: " .. tostring(result) .. "|r")
-            end
-            
-            if success or errorOccurred then
-                addon.recentChatsFrame:Hide()
-            end
-        end)
-        
-        btn:Show()
-        yOffset = yOffset + 45
-    end
-    
-    scrollChild:SetHeight(math.max(yOffset, 1))
+    frame.SetConversationListItems(chats, frame.listFilter ~= filterText or frame.listShowAll ~= showAll)
+    frame.listFilter, frame.listShowAll = filterText, showAll
 end
 
 function addon:SaveRecentChatsPosition()

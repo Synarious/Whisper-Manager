@@ -26,19 +26,19 @@ function addon:CreateFloatingButton()
     
     -- Tooltip
     btn:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine("WhisperManager", 1, 0.82, 0)
-        GameTooltip:AddLine("Left Click: Recent Chats", 1, 1, 1)
-        GameTooltip:AddLine("Right Click: Chat History", 1, 1, 1)
         local modeLabel = addon.GetDefaultBehaviorLabel and addon:GetDefaultBehaviorLabel() or "Silent OFF | Chat OFF"
-        GameTooltip:AddLine("SHIFT+Left Click: Rotate Default Behavior", 0.7, 0.9, 1)
-        GameTooltip:AddLine("Current: " .. modeLabel, 0.8, 0.8, 0.8)
-        GameTooltip:AddLine("ALT+Right Click: Settings", 0.7, 0.7, 1)
-        GameTooltip:AddLine("ALT+Left Click: Move", 0.5, 0.5, 0.5)
-        GameTooltip:Show()
+        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {
+            {"WhisperManager", 1, 0.82, 0},
+            {"Left Click: Recent Chats", 1, 1, 1},
+            {"Right Click: Chat History", 1, 1, 1},
+            {"SHIFT+Left Click: Rotate Default Behavior", 0.7, 0.9, 1},
+            {"Current: " .. modeLabel, 0.8, 0.8, 0.8},
+            {"ALT+Right Click: Settings", 0.7, 0.7, 1},
+            {"ALT+Left Click: Move", 0.5, 0.5, 0.5},
+        })
     end)
     btn:SetScript("OnLeave", function(self)
-        GameTooltip:Hide()
+        addon:HideAddonTooltip()
     end)
     
     -- Drag to move with ALT held

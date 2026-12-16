@@ -1,6 +1,195 @@
 local addon = WhisperManager;
 local SCHEMA_VERSION = 1
 local WINDOW_INITIAL_HISTORY_LIMIT = 100
+-- The per-conversation and account limits apply even when age cleanup is disabled.
+local MAX_ACCOUNT_HISTORY_LINES = 50000
+local HISTORY_CLEANUP_CONVERSATIONS_PER_TICK = 256
+local HISTORY_CLEANUP_MESSAGES_PER_TICK = 12000
+local HISTORY_CLEANUP_EVICTIONS_PER_TICK = 100
+local HISTORY_CLEANUP_BUDGET_MS = 4
+local historyIndex
+local activeHistoryCleanup
+local recentSweepDB, recentSweepTime
+
+local function IsHistoryTimestamp(timestamp)
+    return type(timestamp) == "number" and timestamp > 0 and timestamp < math.huge
+end
+
+-- Read both saved formats; unknown timestamps must never be treated as ancient.
+local function HistoryTimestamp(entry)
+    if type(entry) ~= "table" then return nil end
+    local timestamp = entry.t
+    if type(timestamp) ~= "number" then timestamp = entry.timestamp end
+    if IsHistoryTimestamp(timestamp) then return timestamp end
+end
+addon.GetHistoryTimestamp = HistoryTimestamp
+
+local function HistoryNow()
+    if type(GetServerTime) == "function" then
+        local now = GetServerTime()
+        if IsHistoryTimestamp(now) then return now, true end
+        -- Accept live messages while server time is unavailable, but defer age-based deletion.
+        return time(), false
+    end
+    return time(), true
+end
+addon.GetHistoryTime = HistoryNow
+
+local function PruneHistory(history, keep, limit)
+    local count = #history
+    local ordered, dated, previous = true, true, 0
+    for index = 1, count do
+        local timestamp = HistoryTimestamp(history[index])
+        if not timestamp then
+            dated = false
+            break
+        end
+        if timestamp < previous then ordered = false end
+        previous = timestamp
+    end
+
+    local source = history
+    -- Most conversations are in timestamp order. Sort only legacy out-of-order
+    -- data and keep the original order of entries with the same timestamp.
+    if dated and not ordered then
+        local indices = {}
+        for index = 1, count do indices[index] = index end
+        table.sort(indices, function(a, b)
+            local first, second = HistoryTimestamp(history[a]), HistoryTimestamp(history[b])
+            if first == second then return a < b end
+            return first < second
+        end)
+        source = {}
+        for index = 1, count do source[index] = history[indices[index]] end
+    end
+
+    local retained = 0
+    local changed = source ~= history
+    for index = math.max(1, count - limit + 1), count do
+        local entry = source[index]
+        if not dated or not keep or keep(HistoryTimestamp(entry), count - index + 1) then
+            retained = retained + 1
+            if changed or retained ~= index then history[retained] = entry end
+        end
+    end
+    for index = retained + 1, count do history[index] = nil end
+    return count - retained, changed or retained ~= count, dated and HistoryTimestamp(history[retained]) or nil
+end
+
+local function LatestHistoryTimestamp(history)
+    local latest
+    for i = 1, #history do
+        local timestamp = HistoryTimestamp(history[i])
+        if timestamp and (not latest or timestamp > latest) then latest = timestamp end
+    end
+    return latest
+end
+
+-- Rank conversations by their most recent message. A write can update one
+-- candidate and evict the least recently active conversation from the heap.
+local function OlderConversation(a, b)
+    if a.timestamp == b.timestamp then return a.name < b.name end
+    return a.timestamp < b.timestamp
+end
+
+local function SwapConversations(heap, a, b)
+    heap[a], heap[b] = heap[b], heap[a]
+    heap[a].position, heap[b].position = a, b
+end
+
+local function SinkConversation(heap, position)
+    while position * 2 <= #heap do
+        local child = position * 2
+        if heap[child + 1] and OlderConversation(heap[child + 1], heap[child]) then
+            child = child + 1
+        end
+        if not OlderConversation(heap[child], heap[position]) then break end
+        SwapConversations(heap, child, position)
+        position = child
+    end
+end
+
+local function RepositionConversation(heap, position)
+    while position > 1 do
+        local parent = math.floor(position / 2)
+        if not OlderConversation(heap[position], heap[parent]) then break end
+        SwapConversations(heap, position, parent)
+        position = parent
+    end
+    SinkConversation(heap, position)
+end
+
+local function IndexConversation(index, key, history, latest, deferPosition)
+    local count = type(history) == "table" and #history or 0
+    local node, heap = index.conversations[key], index.heap
+    index.total = index.total + count - (node and node.count or 0)
+    if count == 0 then
+        if node then
+            local position, last = node.position, #heap
+            if position < last then SwapConversations(heap, position, last) end
+            heap[last] = nil
+            index.conversations[key] = nil
+            if position < last then RepositionConversation(heap, position) end
+        end
+        return
+    end
+
+    -- Histories without a known date are kept until dated histories are exhausted.
+    local timestamp = latest or LatestHistoryTimestamp(history) or math.huge
+    if node then
+        node.count = count
+        if node.timestamp == timestamp then return end
+        node.timestamp = timestamp
+    else
+        node = { key = key, name = tostring(key), count = count, timestamp = timestamp, position = #heap + 1 }
+        index.conversations[key] = node
+        heap[node.position] = node
+    end
+    if not deferPosition then RepositionConversation(heap, node.position) end
+end
+
+local function GetHistoryIndex(db)
+    if not historyIndex or historyIndex.db ~= db then
+        historyIndex = { db = db, total = 0, conversations = {}, heap = {} }
+    end
+    return historyIndex
+end
+
+-- A live write must see the entire account if it arrives before the first
+-- background cleanup finishes indexing it. Only that first write does this.
+local function EnsureHistoryIndex(db)
+    local index = GetHistoryIndex(db)
+    if index.complete then return index end
+    for key, history in pairs(db) do
+        if key ~= "__schema" then IndexConversation(index, key, history, nil, true) end
+    end
+    local heap = index.heap
+    for position = math.floor(#heap / 2), 1, -1 do
+        SinkConversation(heap, position)
+    end
+    index.complete = true
+    return index
+end
+
+local function EvictOldestConversation(index, protectedKey)
+    local heap = index.heap
+    local node = heap[1]
+    if not node then return nil end
+    if node.key == protectedKey then
+        -- The second-oldest entry is the earlier of the heap root's children.
+        node = heap[2]
+        if heap[3] and (not node or OlderConversation(heap[3], node)) then node = heap[3] end
+        if not node then return nil end
+    end
+    index.db[node.key] = nil
+    IndexConversation(index, node.key, nil)
+    return node.key, node.count
+end
+
+local function RefreshHistoryWindow(self, key)
+    local window = self.windows and self.windows[key]
+    if window and window:IsVisible() then self:DisplayHistory(window, key, true) end
+end
 
 -- Helper: insert a gray date divider line when messages cross day boundaries
 local function GetDayKey(timestamp)
@@ -9,8 +198,7 @@ local function GetDayKey(timestamp)
 end
 
 local function GetRelativeDateLabel(timestamp)
-    local now = time()
-    local diff = now - timestamp
+    local diff = math.max(0, HistoryNow() - timestamp)
     local dateStr = date("%m/%d/%y", timestamp)
     
     local relative = ""
@@ -41,10 +229,12 @@ function addon:AddMessageToHistory(playerKey, displayName, author, message, clas
     -- Note: InCombatLockdown() does NOT restrict SavedVariables table writes, only secure UI frame
     -- operations. History must always be recorded outside instances so messages aren't lost in combat.
     
-    if not playerKey then return end
+    if type(playerKey) ~= "string" or playerKey == "__schema" then return end
     if not WhisperManager_HistoryDB then WhisperManager_HistoryDB = {} end
+    local index = EnsureHistoryIndex(WhisperManager_HistoryDB)
+    local totalBefore = index.total
     WhisperManager_HistoryDB.__schema = SCHEMA_VERSION  -- Updated schema version (per-message class storage)
-    if not WhisperManager_HistoryDB[playerKey] then
+    if type(WhisperManager_HistoryDB[playerKey]) ~= "table" then
         WhisperManager_HistoryDB[playerKey] = {}
     end
     local history = WhisperManager_HistoryDB[playerKey]
@@ -57,287 +247,197 @@ function addon:AddMessageToHistory(playerKey, displayName, author, message, clas
     local authorName = (author == "Me") and fullPlayerName or author
     
     -- Build entry with class ID if available (convert token to numeric ID for compact storage)
-    local entry = { m = message, a = authorName, t = time() }
+    local entry = { m = message, a = authorName, t = HistoryNow() }
     if classToken and addon.CLASS_TOKEN_TO_ID[classToken] then
         entry.c = addon.CLASS_TOKEN_TO_ID[classToken]  -- Store numeric class ID (1-13)
     end
     
-    table.insert(history, entry)
-    if #history > self.MAX_HISTORY_LINES then
+    local node = index.conversations[playerKey]
+    local latest = node and node.timestamp
+    if latest == math.huge then latest = nil end
+    local timestamp = HistoryTimestamp(entry)
+    local rebuild = #history > self.MAX_HISTORY_LINES
+    if rebuild then
+        local _, _, newestRetained = PruneHistory(history, nil, self.MAX_HISTORY_LINES - 1)
+        latest = newestRetained
+    elseif #history == self.MAX_HISTORY_LINES then
+        if latest and (not timestamp or timestamp < latest) and HistoryTimestamp(history[1]) == latest then
+            latest = nil
+        end
         table.remove(history, 1)
+    end
+    table.insert(history, entry)
+    if latest then latest = math.max(latest, timestamp or 0) end
+    IndexConversation(index, playerKey, history, latest)
+    -- An oversized legacy database is reduced in batches. While that work is
+    -- pending, live messages can replace existing ones without growing it.
+    if index.total > MAX_ACCOUNT_HISTORY_LINES and index.total > totalBefore then
+        local evicted = EvictOldestConversation(index, playerKey)
+        if evicted then
+            RefreshHistoryWindow(self, evicted)
+            if self.RefreshVisibleHistoryBrowser then self:RefreshVisibleHistoryBrowser() end
+        end
     end
     
     -- Update recent chats
     local isBNet = playerKey:match("^bnet_") ~= nil
     self:UpdateRecentChat(playerKey, displayName, isBNet, authorName)
+    return entry, rebuild
 end
 
---- Display message history in a window
--- @param window table The whisper window frame
--- @param playerKey string Canonical player key
-function addon:DisplayHistory(window, playerKey)
-    -- Force a print so we ALWAYS see when this is called
-    addon:DebugMessage("|cffff00ff=== DisplayHistory CALLED ===|r")
-    addon:DebugMessage("|cffff00ffplayerKey: " .. tostring(playerKey) .. "|r")
-    
-    addon:DebugMessage("=== DisplayHistory START ===")
-    addon:DebugMessage("playerKey:", playerKey)
-    addon:DebugMessage("WhisperManager_HistoryDB exists:", WhisperManager_HistoryDB ~= nil)
-    
-    if not WhisperManager_HistoryDB then 
-        addon:DebugMessage("ERROR: WhisperManager_HistoryDB is nil!")
-        return 
+local function ColorCode(color, fallback)
+    if not color then return fallback end
+    return string.format("|cff%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
+end
+
+local function FormatHistoryLine(self, window, playerKey, entry, playerName, fullPlayerName)
+    local timestamp = self.GetHistoryTimestamp(entry)
+    if not timestamp then return end
+    local author = entry.a or entry.author
+    local message = entry.m or entry.message
+    if type(author) ~= "string" or type(message) ~= "string" then return end
+    if window.isBNet then author = self:ResolveBNetID(author, playerKey) end
+    if not author then return end
+
+    local settings = self.settings
+    local isCurrent = author == playerName or author == fullPlayerName
+    local isSelf = isCurrent or author == "Me" or (WhisperManager_CharacterDB and WhisperManager_CharacterDB[author])
+    local color
+    if window.isBNet then
+        color = isSelf and ColorCode(settings.bnetSendColor, "|cff00a8ff")
+            or ColorCode(settings.bnetReceiveColor, "|cff00a8ff")
+    else
+        color = isSelf and ColorCode(settings.whisperSendColor, "|cffff7fff")
+            or ColorCode(settings.whisperReceiveColor, "|cffff7fff")
     end
-    
-    if not window or not window.History then 
-        addon:DebugMessage("ERROR: window or window.History is nil!")
-        addon:DebugMessage("window exists:", window ~= nil)
-        if window then
-            addon:DebugMessage("window.History exists:", window.History ~= nil)
+
+    local coloredAuthor
+    if window.isBNet and not isSelf then
+        local name = window.playerDisplay or self:GetDisplayNameFromKey(playerKey) or author
+        coloredAuthor = "|cff00ddff" .. self:EscapeWhisperText(name) .. "|r"
+    else
+        local classToken = self.CLASS_ID_TO_TOKEN[entry.c]
+        local classColor = ColorCode(classToken and RAID_CLASS_COLORS[classToken], "|cffffd100")
+        local shortName = author:match("^([^%-]+)") or author
+        local label = classColor .. self:EscapeWhisperText(shortName) .. "|r"
+        local getRPName = isCurrent and self.TRP3_GetMyRPNameWithColor
+        if not isSelf then getRPName = self.TRP3_GetRPNameWithColor end
+        local rpName
+        if type(getRPName) == "function" then
+            local ok, name = pcall(getRPName, author)
+            if ok then rpName = name end
         end
-        return 
-    end
-    
-    local historyFrame = window.History
-    historyFrame:Clear()
-    window.__wm_lastDayKey = nil
-    
-    local history = WhisperManager_HistoryDB[playerKey]
-    if not history then 
-        addon:DebugMessage("ERROR: No history found for playerKey:", playerKey)
-        addon:DebugMessage("Available keys in HistoryDB:")
-        for key, _ in pairs(WhisperManager_HistoryDB) do
-            if key ~= "__schema" then
-                addon:DebugMessage("  - " .. tostring(key))
+        if rpName then label = rpName end
+
+        local target = author == "Me" and fullPlayerName or author
+        if target:match("^[^|:%c]+$") then
+            if isSelf then
+                coloredAuthor = color .. "[|Hplayer:" .. target .. "|h" .. label .. "|h" .. color .. "]:|r"
+            else
+                coloredAuthor = "|Hplayer:" .. target .. "|h" .. color .. "[|r" .. label .. color .. "]:|h"
             end
-        end
-        return 
-    end
-    
-    addon:DebugMessage("Found history with", #history, "messages for playerKey:", playerKey)
-
-    -- Extract display name from key instead of using __display
-    local displayName = self:GetDisplayNameFromKey(playerKey)
-    if window.Title then
-        window.playerDisplay = displayName
-        local titlePrefix = window.isBNet and "BNet: " or "Whisper: "
-        window.Title:SetText(titlePrefix .. displayName)
-    end
-    
-    local playerName, playerRealm = UnitName("player")
-    local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-    local fullPlayerName = playerName .. "-" .. realm
-    
-    -- Helper function to check if an author is one of the player's characters
-    local function IsPlayerCharacter(authorName)
-        if not authorName then return false end
-        if authorName == "Me" then return true end
-        
-        -- Initialize character DB if needed (shouldn't happen, but safety check)
-        if not WhisperManager_CharacterDB then WhisperManager_CharacterDB = {} end
-        
-        -- Check if this is a known player character
-        if WhisperManager_CharacterDB[authorName] then return true end
-        
-        -- Also check current character variants
-        if authorName == playerName or authorName == fullPlayerName then
-            return true
-        end
-        
-        return false
-    end
-
-    -- Honor the backlog requested by the conversation's scroll handler.
-    local historyCount = #history
-    local maxLines = math.max(WINDOW_INITIAL_HISTORY_LIMIT, window.__wm_historyRenderLimit or 0)
-    window.__wm_historyRenderLimit = maxLines
-    local startIndex = math.max(1, historyCount - maxLines + 1)
-    -- Date separators count as messages in ScrollingMessageFrame too.
-    historyFrame:SetMaxLines(math.min(historyCount, maxLines) * 2 + 1)
-
-    -- Fixed header shown at the top of history to indicate start of saved backlog
-    historyFrame:AddMessage(startIndex > 1 and "== Scroll up for older messages ==" or "== Start of saved history ==", 1.0, 0.82, 0.0)
-
-    for i = startIndex, historyCount do
-        local entry = history[i]
-        -- Support both old and new format
-        local timestamp = entry.t or entry.timestamp
-        local author = entry.a or entry.author
-        local message = entry.m or entry.message
-        -- Convert numeric class ID to class token
-        local classToken = nil
-        if entry.c then
-            classToken = addon.CLASS_ID_TO_TOKEN[entry.c]
-        end
-        
-        -- Resolve BNet IDs (|KpXX|k) to display names for BNet conversations
-        local originalAuthor = author
-        if window.isBNet and author then
-            author = addon:ResolveBNetID(author, playerKey)
-        end
-        
-        addon:DebugMessage("Processing message", i, "- timestamp:", timestamp, "originalAuthor:", originalAuthor, "resolvedAuthor:", author, "message length:", message and #message or 0)
-        
-        if timestamp and author and message then
-                -- Regular message handling
-            -- Timestamp with customizable color
-                local tsColor = self.settings.timestampColor or {r = 0.8078, g = 0.4863, b = 0.0}
-                local tsColorHex = string.format("%02x%02x%02x", tsColor.r * 255, tsColor.g * 255, tsColor.b * 255)
-                local timeString = "|cff" .. tsColorHex .. date("%H:%M", timestamp) .. "|r"
-                
-                local coloredAuthor
-                local messageColor
-                if IsPlayerCharacter(author) then
-                    -- Use customizable send color for message text
-                    if window.isBNet then
-                        local color = self.settings.bnetSendColor or {r = 0.0, g = 0.66, b = 1.0}
-                        local colorHex = string.format("%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
-                        messageColor = "|cff" .. colorHex
-                    else
-                        local color = self.settings.whisperSendColor or {r = 1.0, g = 0.5, b = 1.0}
-                        local colorHex = string.format("%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
-                        messageColor = "|cff" .. colorHex
-                    end
-                    
-                    -- Try to get RP name with color from TRP3 integration (if loaded)
-                    -- Only use TRP3 RP name if the stored author matches the current character
-                    local isCurrentCharacter = (author == playerName or author == fullPlayerName)
-                    addon:DebugMessage("[Data:DisplayHistory] Checking for TRP3 integration:", addon.TRP3_GetMyRPNameWithColor ~= nil);
-                    local rpNameWithColor = isCurrentCharacter and (addon.TRP3_GetMyRPNameWithColor and addon.TRP3_GetMyRPNameWithColor())
-                    addon:DebugMessage("[Data:DisplayHistory] TRP3 returned my RP name with color:", rpNameWithColor);
-                    
-                    if rpNameWithColor then
-                        -- TRP3 returned a colored name, use it directly in the hyperlink
-                        -- Use the stored author name (character-realm) for the hyperlink target
-                        local nameLink = string.format("|Hplayer:%s|h%s|h", author, rpNameWithColor)
-                        coloredAuthor = string.format("%s[%s]:|r", messageColor, nameLink)
-                        addon:DebugMessage("[Data:DisplayHistory] Using TRP3 colored name");
-                    else
-                        -- No TRP3 name, fall back to class color and character name
-                        addon:DebugMessage("[Data:DisplayHistory] No TRP3 name, using class color");
-                        
-                        -- Use the class token stored in the message if available
-                        local authorClass = classToken
-                        local classColor = authorClass and RAID_CLASS_COLORS[authorClass]
-                        local classColorHex
-                        if classColor then
-                            classColorHex = string.format("%02x%02x%02x", classColor.r * 255, classColor.g * 255, classColor.b * 255)
-                        else
-                            classColorHex = "ffd100"
-                        end
-                        
-                        -- Extract just the character name (without realm) for display
-                        local charName = author:match("^([^%-]+)") or author
-                        
-                        -- Use formatting: brackets outside, hyperlink only around the name
-                        local nameLink = string.format("|Hplayer:%s|h|cff%s%s|r|h", author, classColorHex, charName)
-                        coloredAuthor = string.format("%s[%s]:|r", messageColor, nameLink)
-                    end
-                else
-                    -- Color based on whisper type (receive)
-                    if window.isBNet then
-                        -- Use the window's display name instead of stored author (which might be session ID)
-                        local bnetDisplayName = window.playerDisplay or displayName or author
-                        -- For BNet, use a fixed color for the name (cyan)
-                        coloredAuthor = "|cff00ddff" .. bnetDisplayName .. "|r"
-                        
-                        -- Use customizable receive color for BNet message text
-                        local color = self.settings.bnetReceiveColor or {r = 0.0, g = 0.66, b = 1.0}
-                        local colorHex = string.format("%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
-                        messageColor = "|cff" .. colorHex
-                    else
-                        -- Use customizable receive color for whisper message text
-                        local color = self.settings.whisperReceiveColor or {r = 1.0, g = 0.5, b = 1.0}
-                        local colorHex = string.format("%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
-                        messageColor = "|cff" .. colorHex
-                        
-                        -- Try to get RP name from TRP3 integration (if loaded)
-                        addon:DebugMessage("[Data:DisplayHistory] Checking for TRP3 integration:", addon.TRP3_GetRPNameWithColor ~= nil);
-                        addon:DebugMessage("[Data:DisplayHistory] Author name:", author);
-                        local rpNameWithColor = nil
-                        if type(addon.TRP3_GetRPNameWithColor) == "function" then
-                            -- pcall: TRP3 is iterating on a taint fix and any of its
-                            -- helpers may throw/stub out from under us. Never let
-                            -- history rendering break because of it.
-                            local ok, result = pcall(addon.TRP3_GetRPNameWithColor, author)
-                            if ok then rpNameWithColor = result end
-                        end
-                        addon:DebugMessage("[Data:DisplayHistory] TRP3 returned RP name with color:", rpNameWithColor);
-                        
-                        if rpNameWithColor then
-                            -- TRP3 returned a colored name with possible icon, use it directly
-                            addon:DebugMessage("[Data:DisplayHistory] Using TRP3 colored name");
-                            coloredAuthor = string.format("|Hplayer:%s|h%s[|r%s%s]:|h", author, messageColor, rpNameWithColor, messageColor)
-                        else
-                            -- No TRP3 name, use default class color
-                            local authorDisplayName = author:match("^([^%-]+)") or author
-                            addon:DebugMessage("[Data:DisplayHistory] No TRP3 name, using class color for:", authorDisplayName);
-                            
-                            -- Build clickable hyperlink with class colors
-                            local classColorHex
-                            
-                            -- Use stored class token (converted from numeric ID)
-                            if classToken then
-                                local classColor = RAID_CLASS_COLORS[classToken]
-                                if classColor then
-                                    classColorHex = string.format("%02x%02x%02x", classColor.r * 255, classColor.g * 255, classColor.b * 255)
-                                end
-                            end
-                            
-                            local nameColorHex = classColorHex or "ffd100"  -- Class color or gold
-                            -- Format: brackets in message color, name in class color
-                            coloredAuthor = string.format("|Hplayer:%s|h%s[|r|cff%s%s|r%s]:|h", author, messageColor, nameColorHex, authorDisplayName, messageColor)
-                        end
-                    end
-                end
-            
-                -- CRITICAL: Don't use gsub on message - preserve hyperlinks as-is
-                -- Apply emote and speech formatting (this function preserves hyperlinks)
-                local formattedText = self:FormatEmotesAndSpeech(message)
-                -- Trim any leading whitespace so there is exactly one space after the colon
-                formattedText = formattedText:gsub("^%s+", "")
-                
-                -- Convert URLs to clickable links
-                formattedText = self:ConvertURLsToLinks(formattedText)
-                
-                -- Format message - concatenate parts WITHOUT string.format to preserve hyperlinks
-                -- Simple concatenation preserves all escape sequences
-                local formattedMessage = timeString .. " " .. coloredAuthor .. " " .. messageColor .. formattedText .. "|r"
-                
-                addon:DebugMessage("Adding message to historyFrame:")
-                addon:DebugMessage("  timeString:", timeString)
-                addon:DebugMessage("  coloredAuthor length:", #coloredAuthor)
-                addon:DebugMessage("  messageColor:", messageColor)
-                addon:DebugMessage("  formattedText length:", #formattedText)
-                addon:DebugMessage("  formattedMessage length:", #formattedMessage)
-                historyFrame:AddMessage(formattedMessage)
-                
-                -- Check for divider AFTER this message
-                local nextEntry = history[i+1]
-                local showDivider = false
-                
-                if nextEntry then
-                    local nextTimestamp = nextEntry.t or nextEntry.timestamp
-                    if GetDayKey(timestamp) ~= GetDayKey(nextTimestamp) then
-                        showDivider = true
-                    end
-                else
-                    -- Last message: show divider if older than 6 hours
-                    if (time() - timestamp) > (6 * 3600) then
-                        showDivider = true
-                    end
-                end
-                
-                if showDivider then
-                    AddDateFooter(window, timestamp)
-                end
         else
-            addon:DebugMessage("Skipping message", i, "- missing data. timestamp:", tostring(timestamp), "author:", tostring(author), "message:", tostring(message))
+            coloredAuthor = color .. "[" .. label .. color .. "]:|r"
         end
     end
-    
-    addon:DebugMessage("=== DisplayHistory END - Total messages processed:", #history, "===")
-    historyFrame:ScrollToBottom()
+
+    local timeString = ColorCode(settings.timestampColor, "|cffce7c00") .. date("%H:%M", timestamp) .. "|r"
+    local body = self:FormatWhisperBody(message)
+    return timeString .. " " .. coloredAuthor .. " " .. color .. body .. "|r", timestamp
+end
+
+local function PlayerNames()
+    local name, realm = UnitName("player")
+    return name, name .. "-" .. (realm or GetRealmName()):gsub("%s+", "")
+end
+
+local function AppendHistoryLine(self, window, playerKey, entry, playerName, fullPlayerName)
+    local formatted, timestamp = FormatHistoryLine(self, window, playerKey, entry, playerName, fullPlayerName)
+    if not formatted then return 0 end
+    local added = 1
+    local previous = window.__wm_lastMessageTimestamp
+    if previous and not window.__wm_historyHasFooter and GetDayKey(previous) ~= GetDayKey(timestamp) then
+        AddDateFooter(window, previous)
+        added = added + 1
+    end
+    window.History:AddMessage(formatted)
+    window.__wm_lastMessageTimestamp = timestamp
+    window.__wm_historyHasFooter = false
+    return added
+end
+
+function addon:DisplayHistory(window, playerKey, preserveScroll)
+    if not window or not window.History then return end
+    local frame = window.History
+    if not self:CanChangeAddonFrame(frame) then
+        self:QueueWindowAction("history:" .. playerKey, function() self:DisplayHistory(window, playerKey, preserveScroll) end)
+        return
+    end
+    local offset = preserveScroll and frame.GetScrollOffset and frame:GetScrollOffset() or 0
+    local history = WhisperManager_HistoryDB and WhisperManager_HistoryDB[playerKey]
+    frame:Clear()
+    window.__wm_historyTail = nil
+    window.__wm_lastMessageTimestamp = nil
+    window.__wm_historyHasFooter = false
+    window.__wm_historyLoadedCount = 0
+    if not history or #history == 0 then
+        frame:AddMessage("No message history found.")
+        return
+    end
+
+    if window.Title then
+        local displayName = self:GetDisplayNameFromKey(playerKey)
+        window.playerDisplay = displayName
+        window.Title:SetText((window.isBNet and "BNet: " or "Whisper: ") .. self:EscapeWhisperText(displayName))
+    end
+
+    local count = #history
+    local limit = math.max(WINDOW_INITIAL_HISTORY_LIMIT, window.__wm_historyRenderLimit or 0)
+    local startIndex = math.max(1, count - limit + 1)
+    -- Allow subsequent whispers to append without repeatedly resizing the buffer.
+    -- A message may use one line for its text and one for a date divider.
+    frame:SetMaxLines(math.max(self.MAX_HISTORY_LINES, limit) * 2 + 1)
+    frame:AddMessage(startIndex > 1 and "== Scroll up for older messages ==" or "== Start of saved history ==", 1, 0.82, 0)
+
+    local playerName, fullPlayerName = PlayerNames()
+    for i = startIndex, count do
+        AppendHistoryLine(self, window, playerKey, history[i], playerName, fullPlayerName)
+    end
+    local lastTimestamp = window.__wm_lastMessageTimestamp
+    if lastTimestamp and HistoryNow() - lastTimestamp > 6 * 3600 then
+        AddDateFooter(window, lastTimestamp)
+        window.__wm_historyHasFooter = true
+    end
+    window.__wm_historyTail = history[count]
+    window.__wm_historyLoadedCount = count - startIndex + 1
+    if offset > 0 then
+        frame:SetScrollOffset(math.min(offset, frame:GetMaxScrollRange()))
+    else
+        frame:ScrollToBottom()
+    end
+end
+
+function addon:AddMessageToWindow(playerKey, entry, rebuild)
+    local window = self.windows[playerKey]
+    if not entry or not window or not window.History or not window:IsShown() then return end
+    local frame = window.History
+    local history = WhisperManager_HistoryDB and WhisperManager_HistoryDB[playerKey]
+    if not history or history[#history] ~= entry then return end
+    if window.__wm_historyTail == entry then return end
+    if rebuild or not window.__wm_historyTail or window.__wm_historyTail ~= history[#history - 1]
+        or not self:CanChangeAddonFrame(frame) then
+        self:DisplayHistory(window, playerKey, true)
+        return
+    end
+
+    local offset = frame.GetScrollOffset and frame:GetScrollOffset() or 0
+    local playerName, fullPlayerName = PlayerNames()
+    local added = AppendHistoryLine(self, window, playerKey, entry, playerName, fullPlayerName)
+    window.__wm_historyTail = entry
+    window.__wm_historyLoadedCount = math.min(#history, window.__wm_historyLoadedCount + 1)
+    if offset > 0 and added > 0 then
+        frame:SetScrollOffset(math.min(offset + added, frame:GetMaxScrollRange()))
+    end
 end
 
 -- Recent Chat Management
@@ -351,12 +451,21 @@ function addon:UpdateRecentChat(playerKey, displayName, isBNet, author)
         WhisperManager_RecentChats = {}
     end
     
-    local now = time()
+    local now, canExpire = HistoryNow()
     
-    -- Clean up old entries (older than 72 hours)
-    for key, data in pairs(WhisperManager_RecentChats) do
-        if data and data.lastMessageTime and (now - data.lastMessageTime) > self.RECENT_CHAT_EXPIRY then
-            WhisperManager_RecentChats[key] = nil
+    -- Sweep activity at most once a minute. An auto-hide preference outlives
+    -- the activity record and should not leave a stale unread indicator.
+    if canExpire and (recentSweepDB ~= WhisperManager_RecentChats or now < recentSweepTime or now - recentSweepTime >= 60) then
+        recentSweepDB, recentSweepTime = WhisperManager_RecentChats, now
+        for key, data in pairs(WhisperManager_RecentChats) do
+            if type(data) == "table" and type(data.lastMessageTime) == "number"
+                and now - data.lastMessageTime > self.RECENT_CHAT_EXPIRY then
+                if data.autoHideWindow == true then
+                    data.isRead = true
+                else
+                    WhisperManager_RecentChats[key] = nil
+                end
+            end
         end
     end
     
@@ -426,7 +535,7 @@ function addon:SetChatAutoHidden(playerKey, shouldHide)
 
     if not WhisperManager_RecentChats[playerKey] then
         WhisperManager_RecentChats[playerKey] = {
-            lastMessageTime = time(),
+            lastMessageTime = HistoryNow(),
             isRead = true,
             isBNet = playerKey:match("^bnet_") ~= nil,
         }
@@ -445,7 +554,7 @@ end
 
 -- Utility Functions
 local function GetTimeAgo(timestamp)
-    local now = time()
+    local now = HistoryNow()
     local diff = now - timestamp
     
     if diff < 60 then
@@ -465,81 +574,134 @@ end
 -- Export GetTimeAgo for use in other modules
 addon.GetTimeAgo = GetTimeAgo;
 
--- Read both saved formats; unknown timestamps must never be treated as ancient.
-local function HistoryTimestamp(entry)
-    if type(entry) ~= "table" then return nil end
-    local timestamp = entry.t
-    if type(timestamp) ~= "number" then timestamp = entry.timestamp end
-    if type(timestamp) == "number" and timestamp > 0 and timestamp < math.huge then return timestamp end
-end
-addon.GetHistoryTimestamp = HistoryTimestamp
-
--- Sort a copy with the original index as a tie-breaker, then update only array
--- entries so conversation metadata and references survive cleanup.
-local function PruneHistory(history, keep)
-    local sorted = {}
-    for index, entry in ipairs(history) do
-        local timestamp = HistoryTimestamp(entry)
-        if not timestamp then return 0, false end -- Preserve this conversation for manual repair.
-        sorted[#sorted + 1] = {entry = entry, timestamp = timestamp, index = index}
-    end
-    table.sort(sorted, function(a, b)
-        if a.timestamp == b.timestamp then return a.index < b.index end
-        return a.timestamp < b.timestamp
-    end)
-    local retained = {}
-    for index, item in ipairs(sorted) do
-        if keep(item.timestamp, #sorted - index + 1) then retained[#retained + 1] = item.entry end
-    end
-    local oldCount, changed = #history, false
-    for index = 1, oldCount do
-        if history[index] ~= retained[index] then changed = true end
-        history[index] = retained[index]
-    end
-    return oldCount - #retained, changed
-end
-
 -- History Retention Cleanup
-function addon:RunHistoryRetentionCleanup()
-    if not self:IsSafeToOperate() then return end
-    local settings = (WhisperManager_Config or {}).settings or {}
-    local mode = settings.historyRetentionMode or "none"
-    if mode == "none" then return end
-    local policy
-    for _, option in ipairs(self.RETENTION_OPTIONS or {}) do
-        if option.value == mode then policy = option; break end
-    end
-    if not policy then return end
-    local now, secondsPerMonth = time(), 30 * 24 * 60 * 60
-    local players, deleted, changed = 0, 0, false
-    for key, history in pairs(WhisperManager_HistoryDB or {}) do
-        if key ~= "__schema" and type(history) == "table" and #history > 0 then
-            local removed, reordered = PruneHistory(history, function(timestamp, newestIndex)
-                local age = (now - timestamp) / secondsPerMonth
-                return (newestIndex <= policy.keepCount and (not policy.keepMonths or age <= policy.keepMonths))
-                    or age < policy.deleteMonths
-            end)
-            players, deleted = players + 1, deleted + removed
-            changed = changed or reordered
+local function GetRetentionPredicate(options, mode)
+    local now, canPruneByAge = HistoryNow()
+    if not canPruneByAge then return nil end
+    for _, option in ipairs(options or {}) do
+        if option.value == mode then
+            local secondsPerMonth = 30 * 24 * 60 * 60
+            local ordinaryCutoff = now - option.deleteMonths * secondsPerMonth
+            local recentCutoff = option.keepMonths and now - option.keepMonths * secondsPerMonth or 0
+            return function(timestamp, newestIndex)
+                return timestamp > ordinaryCutoff
+                    or (newestIndex <= option.keepCount and timestamp >= recentCutoff)
+            end
         end
     end
-    local emptyRemoved = self:CleanupEmptyHistoryEntries()
-    self:CleanupWindowPositions()
-    if changed or emptyRemoved > 0 then self:RefreshAllOpenWindows() end
-    if deleted > 0 or emptyRemoved > 0 then
-        self:Print(string.format("History cleanup complete: Removed %d old messages and %d empty conversations (%d conversations checked).",
-            deleted, emptyRemoved, players))
+end
+
+function addon:RunHistoryRetentionCleanup(deferred)
+    if not self:IsSafeToOperate() then return end
+    local db = WhisperManager_HistoryDB
+    if not db then return end
+    local settings = (WhisperManager_Config or {}).settings or {}
+    local mode = settings.historyRetentionMode or "none"
+    if deferred and activeHistoryCleanup and activeHistoryCleanup.db == db
+        and activeHistoryCleanup.mode == mode then return end
+
+    local job = { db = db, mode = mode }
+    activeHistoryCleanup = job
+    local keys, index, keep
+    local cursor, deleted, removedConversations = 1, 0, 0
+    local function Step()
+        if activeHistoryCleanup ~= job then return end
+        if db ~= WhisperManager_HistoryDB or not self:IsSafeToOperate() then
+            activeHistoryCleanup = nil
+            return
+        end
+
+        if not keys then
+            index = GetHistoryIndex(db)
+            keep = GetRetentionPredicate(self.RETENTION_OPTIONS, mode)
+            keys = {}
+            for key in pairs(db) do
+                if key ~= "__schema" then keys[#keys + 1] = key end
+            end
+        end
+
+        local started = deferred and debugprofilestop and debugprofilestop()
+        local function OutOfTime()
+            return started and debugprofilestop() - started >= HISTORY_CLEANUP_BUDGET_MS
+        end
+        local last = deferred and math.min(#keys, cursor + HISTORY_CLEANUP_CONVERSATIONS_PER_TICK - 1) or #keys
+        local messagesChecked = 0
+        while cursor <= last do
+            local key = keys[cursor]
+            local history = db[key]
+            local changed, latest
+            if type(history) == "table" and #history > 0 then
+                messagesChecked = messagesChecked + #history
+                local removed
+                removed, changed, latest = PruneHistory(history, keep, self.MAX_HISTORY_LINES)
+                deleted = deleted + removed
+            end
+            IndexConversation(index, key, history, latest)
+            if history ~= nil and (type(history) ~= "table" or #history == 0) then
+                db[key] = nil
+                removedConversations = removedConversations + 1
+                changed = true
+            end
+            if changed then RefreshHistoryWindow(self, key) end
+            cursor = cursor + 1
+            if deferred and (messagesChecked >= HISTORY_CLEANUP_MESSAGES_PER_TICK or OutOfTime()) then break end
+        end
+
+        local evicted = 0
+        local affectedWindows
+        if cursor > #keys then
+            index.complete = true
+            while index.total > MAX_ACCOUNT_HISTORY_LINES do
+                if deferred and (evicted >= HISTORY_CLEANUP_EVICTIONS_PER_TICK or (evicted > 0 and OutOfTime())) then break end
+                local key, removed = EvictOldestConversation(index)
+                if not key then break end
+                if self.windows and self.windows[key] then
+                    affectedWindows = affectedWindows or {}
+                    affectedWindows[key] = true
+                end
+                deleted = deleted + removed
+                removedConversations = removedConversations + 1
+                evicted = evicted + 1
+            end
+        end
+        if affectedWindows then
+            for key in pairs(affectedWindows) do RefreshHistoryWindow(self, key) end
+        end
+
+        if deferred and (cursor <= #keys or index.total > MAX_ACCOUNT_HISTORY_LINES) then
+            C_Timer.After(0, Step)
+            return
+        end
+        activeHistoryCleanup = nil
+        if keep then self:CleanupWindowPositions() end
+        if removedConversations > 0 then
+            if self.RefreshVisibleHistoryBrowser then self:RefreshVisibleHistoryBrowser() end
+            if self.recentChatsFrame and self.recentChatsFrame:IsShown() and self.RefreshRecentChats then
+                self:RefreshRecentChats()
+            end
+        end
+        if deleted > 0 or removedConversations > 0 then
+            self:Print(string.format("History cleanup complete: Removed %d messages and %d conversations (%d conversations checked).",
+                deleted, removedConversations, #keys))
+        end
+    end
+    if deferred and C_Timer and C_Timer.After then C_Timer.After(0, Step) else
+        deferred = false
+        Step()
     end
 end
 
 function addon:RunDebugRetentionCleanup()
     if not self:IsSafeToOperate() then return end
-    local now, deleted, changed = time(), 0, false
-    for key, history in pairs(WhisperManager_HistoryDB or {}) do
+    local now, deleted, changed = HistoryNow(), 0, false
+    local db = WhisperManager_HistoryDB or {}
+    local index = EnsureHistoryIndex(db)
+    for key, history in pairs(db) do
         if key ~= "__schema" and type(history) == "table" and #history > 0 then
-            local removed, reordered = PruneHistory(history, function(timestamp, newestIndex)
+            local removed, reordered, latest = PruneHistory(history, function(timestamp, newestIndex)
                 return newestIndex <= 3 or now - timestamp < 120
-            end)
+            end, self.MAX_HISTORY_LINES)
+            IndexConversation(index, key, history, latest)
             deleted, changed = deleted + removed, changed or reordered
         end
     end
@@ -556,7 +718,7 @@ function addon:RefreshAllOpenWindows()
     for playerKey, window in pairs(addon.windows) do
         if window and window:IsVisible() then
             addon:DebugMessage("Refreshing window for: " .. tostring(playerKey))
-            addon:DisplayHistory(window, playerKey)
+            addon:DisplayHistory(window, playerKey, true)
         end
     end
 end
@@ -582,6 +744,7 @@ function addon:CleanupEmptyHistoryEntries()
     -- Remove the empty entries
     for _, key in ipairs(keysToRemove) do
         historyDB[key] = nil
+        if historyIndex and historyIndex.db == historyDB then IndexConversation(historyIndex, key, nil) end
         removedCount = removedCount + 1
     end
     
@@ -741,33 +904,11 @@ end
 function addon:ResolveBNetID(authorString, playerKey)
     if not authorString or authorString == "" then return "Unknown" end
 
-    -- Session tokens look like |Kp123|k — try to resolve to a friendly display name
-    if authorString:match("^|Kp%d+|k$") then
-        -- 1) Prefer the BattleTag extracted from the provided playerKey (fast and deterministic)
-        if playerKey and playerKey:match("^bnet_") then
-            local battleTag = playerKey:match("^bnet_(.+)")
-            if battleTag and battleTag ~= "" then
-                return battleTag:match("^([^#]+)") or battleTag
-            end
-        end
-
-        -- 2) Fallback: scan the Battle.net friends list for a friendly name (accountName preferred)
-        local num = BNGetNumFriends() or 0
-        for i = 1, num do
-            local info = C_BattleNet.GetFriendAccountInfo(i)
-            if info then
-                if info.accountName and info.accountName ~= "" then
-                    return info.accountName
-                elseif info.battleTag and info.battleTag ~= "" then
-                    return info.battleTag:match("^([^#]+)") or info.battleTag
-                end
-            end
-        end
-
-        -- 3) Last resort
-        return "BNet Friend"
+    -- Saved session tokens can expire. Use the conversation's stable BattleTag.
+    if authorString:find("|K", 1, true) then
+        local battleTag = playerKey and playerKey:match("^bnet_(.+)$")
+        return self:GetReadableBNetName({battleTag = battleTag})
     end
 
-    -- Not a session token — return input unchanged
     return authorString
 end

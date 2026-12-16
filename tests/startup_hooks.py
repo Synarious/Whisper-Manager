@@ -93,5 +93,24 @@ hooks.ActivateChat({GetAttribute=function() return secret end,GetName=function()
  Insert=function() end,SetText=function() end,HighlightText=function() end})
 assert(a:AreConversationKeysEqual('c_Friend-Realm','c_friend-realm'))
 assert(not a:AreConversationKeysEqual(secret,'c_friend-realm'))
+
+-- Blizzard can use the account-name token in a friends-list whisper action.
+local token='|Ks7 |k'
+strlower=string.lower
+function BNGetNumFriends() return 2 end
+C_BattleNet={GetFriendAccountInfo=function(i)
+ if i==1 then return {bnetAccountID=5,battleTag='Other#42',accountName='|Ks5 |k'} end
+ return {bnetAccountID=7,battleTag='Friend#123',accountName=token}
+end}
+a.IsChatAutoHidden=function() return false end
+a.__silentModeEnabled=true
+local recent
+a.UpdateRecentChat=function(_,key,name,isBNet) recent={key,name,isBNet} end
+a.MarkChatAsRead=function() end
+local nextTimer=#timers+1
+hooks.SendBNetTell(token)
+assert(timers[nextTimer])
+timers[nextTimer]()
+assert(recent and recent[1]=='bnet_Friend#123' and recent[2]=='Friend' and recent[3])
 ''')
 print('Passed: schema rejection leaves data untouched, startup stays disabled, recovery commands remain available, successful initialization is idempotent and chat hooks reject secrets/restrictions.')

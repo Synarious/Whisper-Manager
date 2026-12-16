@@ -1,4 +1,5 @@
-## Interface: 120000, 120005, 120100, 120105
+## Interface: 120000, 120005, 120100, 120105, 120200
+## Interface-Camelot: 16001
 ## Title: Whisper Manager
 ## Notes: Whisper addon with window managment, editbox improvements and cross-character history.
 ## Author: Synarious | syfusion.com/github | https://github.com/Synarious/Whisper-Manager

@@ -132,14 +132,21 @@ end
 assert(a:CreateWindow('bnet_Test#123',42,'Test',true)==win)
 -- Reproduce the first Battle.net right-click, before any messages exist.
 local savedEnforce,savedDisplay,savedFocus=a.EnforceChatModeRestrictions,a.DisplayHistory,a.FocusWindow
-C_BattleNet.GetAccountInfoByID=function() return {battleTag='First#123',accountName='First'} end
+local token='|Ks7 |k'
+local accountInfo={battleTag='First#123',accountName=token}
+C_BattleNet.GetAccountInfoByID=function() return accountInfo end
 a.EnforceChatModeRestrictions=function() end
 a.DisplayHistory=function() end
 a.FocusWindow=function() end
-assert(a:OpenBNetConversation(43,'First'), 'First Battle.net open must succeed before sending')
+assert(a:OpenBNetConversation(43,token), 'First Battle.net open must succeed before sending')
 local first=a.windows['bnet_First#123']
 assert(first and first:IsShown(), 'First Battle.net open must show the conversation')
 assert(first.copyBtn.wmIcon and first.closeBtn.wmIcon, 'First open must finish button styling')
+assert(first.title:GetText()=='BNet: '..token, 'FontString must receive the intact name token')
+assert(first.displayName=='First', 'Plain-text labels must use the BattleTag name')
+accountInfo.accountName=''
+assert(a:OpenBNetConversation(43,token))
+assert(first.title:GetText()=='BNet: First', 'Only a token from the live account name may reach the title')
 a.EnforceChatModeRestrictions,a.DisplayHistory,a.FocusWindow=savedEnforce,savedDisplay,savedFocus
 win.Input:SetText(string.rep('b',500))
 win.Input.scripts.OnEnterPressed(win.Input)

@@ -258,7 +258,8 @@ function addon:ShowChatExportDialog(playerKey, displayName, parentWindow)
     
     local frame = addon.chatExportFrame
     if not frame then
-        frame = CreateFrame("Frame", "WhisperManager_ChatExportFrame", addon:GetOverlayParent(), "BackdropTemplate")
+        frame = CreateFrame("Frame", "WhisperManager_ChatExportFrame", addon:GetOverlayParent(),
+            "BackdropTemplate,WhisperManager_KeyboardInputTemplate")
         frame:SetSize(600, 500)
         frame:SetPoint("CENTER")
         frame:SetFrameStrata("DIALOG")
@@ -322,7 +323,6 @@ function addon:ShowChatExportDialog(playerKey, displayName, parentWindow)
                 self:Hide()
             end
         end)
-        frame:SetPropagateKeyboardInput(true)
         
         addon.chatExportFrame = frame
     end

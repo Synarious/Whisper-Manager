@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 lua = runpy.run_path(str(ROOT / 'tests/message_sender.py'))['lua']
 lua.execute(r'''
 local a=WhisperManager
+advanceShortTimer()
 timers={}
 local w=window('c_friend-Realm','friend-Realm',false)
 w.Input.text=string.rep('x',300)
@@ -19,6 +20,7 @@ assert(#sent==before+1)
 a:ConfirmQueuedWhisper('c_FRIEND-REALM',sent[#sent].text)
 assert(not w.whisperSendPending)
 
+advanceShortTimer()
 timers={}
 local one=window('c_One-Realm','One-Realm',false)
 local two=window('c_Two-Realm','Two-Realm',false)
@@ -41,6 +43,7 @@ assert(not a.lastFailedWhisperWindow and #sent==dispatched)
 a:RecoverUnsentWhisper(); assert(a.lastNotice=='No saved unsent whisper.')
 
 -- A second failed send in one window must not overwrite the first saved draft.
+advanceShortTimer()
 timers={}
 one.Input.text='older failure'; a:SendComposedWhisper(one,one.Input.text)
 one.Input.text='draft'; a:CancelRestrictedWhispers('first cancellation')

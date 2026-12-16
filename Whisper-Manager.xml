@@ -1,4 +1,7 @@
 <Ui xmlns="http://www.blizzard.com/wow/ui/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+
+    <!-- Configure key propagation at creation since the Lua setter can be blocked in combat. -->
+    <Frame name="WhisperManager_KeyboardInputTemplate" virtual="true" propagateKeyboardInput="true"/>
     
     <!-- CORE: Minimal core - namespace and state only -->
     <Script file="Core.lua"/>

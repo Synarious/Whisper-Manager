@@ -1,8 +1,39 @@
 -- History viewer and search UI
 local addon = WhisperManager;
 
+local function CreateHistoryListRow(parent)
+    local row = CreateFrame("Button", nil, parent)
+    row:SetSize(180, 37)
+    row.bg = row:CreateTexture(nil, "BACKGROUND")
+    row.bg:SetAllPoints()
+    row.highlight = row:CreateTexture(nil, "HIGHLIGHT")
+    row.highlight:SetAllPoints()
+    row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    row.nameText:SetPoint("TOPLEFT", 5, -5)
+    row.nameText:SetPoint("TOPRIGHT", -5, -5)
+    row.nameText:SetJustifyH("LEFT")
+    row.nameText:SetWordWrap(false)
+    row.timeText = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    row.timeText:SetPoint("TOPLEFT", row.nameText, "BOTTOMLEFT", 0, -2)
+    row.timeText:SetTextColor(0.7, 0.7, 0.7)
+    row:SetScript("OnClick", function(self)
+        local conversation = self.conversation
+        if conversation then
+            addon:ShowHistoryDetail(conversation.playerKey, conversation.displayName)
+        end
+    end)
+    return row
+end
+
+local function BindHistoryListRow(row, conversation, index)
+    row.nameText:SetText(addon:EscapeWhisperText(conversation.displayName))
+    row.timeText:SetText(addon.GetTimeAgo(conversation.lastTimestamp))
+    addon:StyleThemeRow(row, index)
+end
+
 function addon:CreateHistoryFrame()
-    local frame = CreateFrame("Frame", "WhisperManager_History", UIParent, "BackdropTemplate")
+    local frame = CreateFrame("Frame", "WhisperManager_History", UIParent,
+        "BackdropTemplate,WhisperManager_KeyboardInputTemplate")
     frame:SetSize(500, 600)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("DIALOG")
@@ -31,8 +62,6 @@ function addon:CreateHistoryFrame()
     frame:SetToplevel(true)
     
     -- Keyboard handling - capture navigation keys and ESC
-    -- Allow most keys to propagate to the game (so movement keys still work)
-    frame:SetPropagateKeyboardInput(true)
     frame:SetScript("OnKeyDown", function(self, key)
         -- Let common movement keys pass through so player can move with WASD
         if key == "W" or key == "A" or key == "S" or key == "D" then
@@ -92,12 +121,10 @@ function addon:CreateHistoryFrame()
         if f then f:Hide() end
     end)
     frame.closeBtn:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Close", 1, 1, 1)
-        GameTooltip:Show()
+        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {{"Close", 1, 1, 1}})
     end)
     frame.closeBtn:SetScript("OnLeave", function(self)
-        GameTooltip:Hide()
+        addon:HideAddonTooltip()
     end)
     
     -- Resize button
@@ -142,6 +169,7 @@ function addon:CreateHistoryFrame()
     frame.listScrollChild = CreateFrame("Frame", nil, frame.listScrollFrame)
     frame.listScrollChild:SetSize(180, 1)
     frame.listScrollFrame:SetScrollChild(frame.listScrollChild)
+    addon:SetupConversationList(frame, frame.listScrollFrame, frame.listScrollChild, 41, CreateHistoryListRow, BindHistoryListRow)
     
     -- Enable mouse wheel scrolling for history list
     frame.listScrollFrame:EnableMouseWheel(true)
@@ -190,13 +218,13 @@ function addon:CreateHistoryFrame()
         end
     end)
     frame.exportBtn:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Export Chat", 1, 1, 1)
-        GameTooltip:AddLine("Export this conversation to copyable text", 0.8, 0.8, 0.8, true)
-        GameTooltip:Show()
+        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {
+            {"Export Chat", 1, 1, 1},
+            {"Export this conversation to copyable text", 0.8, 0.8, 0.8, true},
+        })
     end)
     frame.exportBtn:SetScript("OnLeave", function(self)
-        GameTooltip:Hide()
+        addon:HideAddonTooltip()
     end)
     
     -- Detail scroll frame with proper scrolling support
@@ -236,47 +264,14 @@ function addon:CreateHistoryFrame()
         frame.detailScrollBar:SetValue(maxScroll)
     end
     frame.detailScrollFrame:SetScript("OnHyperlinkClick", function(self, link, text, button)
-        if addon:IsSecretValue(link) or addon:IsSecretValue(text) then return end
+        if addon:IsSecretValue(link) or addon:IsSecretValue(text) or type(link) ~= "string" then return end
         addon:DebugMessage("Hyperlink clicked in history:", link, text, button)
         
-        -- Handle chatfilter links manually
-        local type, value = link:match("(%a+):(.+)")
-        local isChatFilter = (type == "chatfilter" and value and value:match("^censoredmessage"))
-        local isCensoredMessage = (link:match("^censoredmessage"))
-        
-        if isChatFilter or isCensoredMessage then
-             local lineID
-             if isChatFilter then
-                 local _, id = strsplit(":", value)
-                 lineID = tonumber(id)
-             else
-                 local _, id = strsplit(":", link)
-                 lineID = tonumber(id)
-             end
-             
-             if lineID then
-                 C_ChatInfo.UncensorChatLine(lineID)
-                 local newText = C_ChatInfo.GetChatLineText(lineID)
-                 if addon:IsSecretValue(newText) then return end
-                 if newText and newText ~= "" then
-                     -- Update history DB
-                     local playerKey = addon.historyFrame and addon.historyFrame.exportBtn and addon.historyFrame.exportBtn.playerKey
-                     if playerKey and WhisperManager_HistoryDB and WhisperManager_HistoryDB[playerKey] then
-                         local history = WhisperManager_HistoryDB[playerKey]
-                         for i = #history, 1, -1 do
-                             if history[i].m and history[i].m:find(link, 1, true) then
-                                 history[i].m = newText
-                                 break
-                             end
-                         end
-                         -- Refresh display
-                         addon:ShowHistoryDetail(playerKey, addon.historyFrame.exportBtn.displayName)
-                     end
-                 else
-                     addon:Print("Unable to reveal message: The original text is no longer in the game memory (session expired).")
-                 end
-             end
-             return
+        local export = frame.exportBtn
+        local consumed, revealed = addon:HandleCensoredWhisperLink(export.playerKey, link)
+        if consumed then
+            if revealed then addon:ShowHistoryDetail(export.playerKey, export.displayName) end
+            return
         end
 
         -- Handle WM's own URL links directly; never route them through Blizzard's
@@ -296,15 +291,11 @@ function addon:CreateHistoryFrame()
         securecallfunction(SetItemRef, link, text, button, self)
     end)
     frame.detailScrollFrame:SetScript("OnHyperlinkEnter", function(self, link, text, button)
-        if addon:IsSecretValue(link) then return end
-        -- Note: ShowUIPanel is protected, use GameTooltip:Show() instead
-        GameTooltip:SetOwner(self, "ANCHOR_CURSOR")
-        GameTooltip:SetHyperlink(link)
-        GameTooltip:Show()
+        if addon:IsSecretValue(link) or not addon:CanShowWhisperLinkTooltip(link) then return end
+        addon:ShowAddonHyperlinkTooltip(self, link)
     end)
     frame.detailScrollFrame:SetScript("OnHyperlinkLeave", function(self)
-        -- Note: HideUIPanel is protected, use GameTooltip:Hide() instead
-        GameTooltip:Hide()
+        addon:HideAddonTooltip()
     end)
     
     -- Enable mouse wheel scrolling
@@ -393,19 +384,36 @@ function addon:ToggleHistoryFrame()
     self:SetHistoryFrameShown(not shown)
 end
 
+function addon:RefreshVisibleHistoryBrowser()
+    local frame = self.historyFrame
+    if frame and frame:IsShown() then
+        self:RefreshHistoryList(frame.searchBox:GetText())
+    end
+end
+
 function addon:RefreshHistoryList(filterText)
-    if not self.historyFrame then return end
-    local scrollChild = self.historyFrame.listScrollChild
-    if not self:CanChangeAddonFrame(self.historyFrame) or not self:CanChangeAddonFrame(scrollChild) then
+    local frame = self.historyFrame
+    if not frame then return end
+    if not self:CanChangeAddonFrame(frame) or not self:CanChangeAddonFrame(frame.listScrollChild) then
         self:QueueWindowAction("history-list", function() self:RefreshHistoryList(filterText) end)
         return
     end
-    local rows = self.historyFrame.rows or {}
-    self.historyFrame.rows = rows
-    for _, row in ipairs(rows) do row:Hide() end
+    local historyDB = WhisperManager_HistoryDB or {}
+    local export = frame.exportBtn
+    if export.playerKey then
+        local selectedHistory = historyDB[export.playerKey]
+        if type(selectedHistory) ~= "table" or #selectedHistory == 0 then
+            export.playerKey = nil
+            export.displayName = nil
+            export:Hide()
+            frame.detailTitle:SetText("Select a conversation")
+            frame.detailScrollFrame:Clear()
+            frame.detailScrollBar.UpdateRange()
+        end
+    end
     local conversations = {}
     filterText = (filterText or ""):lower()
-    for playerKey, history in pairs(WhisperManager_HistoryDB or {}) do
+    for playerKey, history in pairs(historyDB) do
         if playerKey ~= "__schema" and type(history) == "table" and #history > 0 then
             local displayName = self:GetDisplayNameFromKey(playerKey)
             if filterText == "" or displayName:lower():find(filterText, 1, true) then
@@ -421,33 +429,8 @@ function addon:RefreshHistoryList(filterText)
         if a.lastTimestamp == b.lastTimestamp then return a.playerKey < b.playerKey end
         return a.lastTimestamp > b.lastTimestamp
     end)
-    for i, conv in ipairs(conversations) do
-        local btn = rows[i]
-        if not btn then
-            btn = CreateFrame("Button", nil, scrollChild)
-            rows[i] = btn
-            btn:SetSize(180, 37)
-            btn.bg = btn:CreateTexture(nil, "BACKGROUND")
-            btn.bg:SetAllPoints()
-            btn.highlight = btn:CreateTexture(nil, "HIGHLIGHT")
-            btn.highlight:SetAllPoints()
-            btn.nameText = btn:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-            btn.nameText:SetPoint("TOPLEFT", 5, -5)
-            btn.nameText:SetPoint("TOPRIGHT", -5, -5)
-            btn.nameText:SetJustifyH("LEFT")
-            btn.nameText:SetWordWrap(false)
-            btn.timeText = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-            btn.timeText:SetPoint("TOPLEFT", btn.nameText, "BOTTOMLEFT", 0, -2)
-            btn.timeText:SetTextColor(0.7, 0.7, 0.7)
-        end
-        btn:SetPoint("TOPLEFT", 0, -(i - 1) * 41)
-        btn.nameText:SetText(conv.displayName)
-        btn.timeText:SetText(self.GetTimeAgo(conv.lastTimestamp))
-        self:StyleThemeRow(btn, i)
-        btn:SetScript("OnClick", function() addon:ShowHistoryDetail(conv.playerKey, conv.displayName) end)
-        btn:Show()
-    end
-    scrollChild:SetHeight(math.max(#conversations * 41, 1))
+    frame.SetConversationListItems(conversations, frame.listFilter ~= filterText)
+    frame.listFilter = filterText
 end
 
 function addon:FilterHistoryList(filterText)
@@ -461,7 +444,7 @@ function addon:ShowHistoryDetail(playerKey, displayName)
     local detailScroll = self.historyFrame.detailScrollFrame
     local exportBtn = self.historyFrame.exportBtn
     
-    detailTitle:SetText(displayName)
+    detailTitle:SetText(self:EscapeWhisperText(displayName))
     detailScroll:Clear()
     
     -- Show export button and store player info
@@ -491,8 +474,7 @@ function addon:ShowHistoryDetail(playerKey, displayName)
     end
 
     local function GetRelativeDateLabel(timestamp)
-        local now = time()
-        local diff = now - timestamp
+        local diff = math.max(0, self:GetHistoryTime() - timestamp)
         local dateStr = date("%m/%d/%y", timestamp)
         
         local relative = ""
@@ -512,22 +494,21 @@ function addon:ShowHistoryDetail(playerKey, displayName)
     end
     
     for i, entry in ipairs(history) do
-        -- Support both old and new format
-        local timestamp = entry.t or entry.timestamp
-        local author = entry.a or entry.author
-        local message = entry.m or entry.message
+        local timestamp = self.GetHistoryTimestamp(entry)
+        local author = timestamp and (entry.a or entry.author)
+        local message = timestamp and (entry.m or entry.message)
         -- Convert numeric class ID to class token
         local classToken = nil
-        if entry.c then
+        if timestamp and entry.c then
             classToken = addon.CLASS_ID_TO_TOKEN[entry.c]
         end
         
         -- Resolve BNet IDs (|KpXX|k) to display names for BNet conversations
-        if isBNet and author then
+        if isBNet and type(author) == "string" then
             author = addon:ResolveBNetID(author, playerKey)
         end
         
-        if timestamp and author and message then
+        if timestamp and type(author) == "string" and type(message) == "string" then
             -- Timestamp with customizable color
             local tsColor = self.settings.timestampColor or {r = 0.8078, g = 0.4863, b = 0.0}
             local tsColorHex = string.format("%02x%02x%02x", tsColor.r * 255, tsColor.g * 255, tsColor.b * 255)
@@ -561,10 +542,13 @@ function addon:ShowHistoryDetail(playerKey, displayName)
                     classColorHex = "ffd100"
                 end
                 -- Extract display name from stored author, fall back to current player name
-                local displayAuthor = author:match("^([^%-]+)") or playerName
+                local displayAuthor = self:EscapeWhisperText(author:match("^([^%-]+)") or playerName)
                 local hyperlinkTarget = (author ~= "Me") and author or fullPlayerName
                 -- Format: brackets in message color, name in class color
-                coloredAuthor = string.format("|Hplayer:%s|h%s[|r|cff%s%s|r%s]:|h", hyperlinkTarget, messageColor, classColorHex, displayAuthor, messageColor)
+                coloredAuthor = string.format("%s[|r|cff%s%s|r%s]:", messageColor, classColorHex, displayAuthor, messageColor)
+                if hyperlinkTarget:match("^[^|:%c]+$") then
+                    coloredAuthor = "|Hplayer:" .. hyperlinkTarget .. "|h" .. coloredAuthor .. "|h"
+                end
             else
                 -- Color based on whisper type (receive)
                 if isBNet then
@@ -574,7 +558,7 @@ function addon:ShowHistoryDetail(playerKey, displayName)
                     local color = self.settings.bnetReceiveColor or {r = 0.0, g = 0.66, b = 1.0}
                     local colorHex = string.format("%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
                     messageColor = "|cff" .. colorHex
-                    coloredAuthor = "|TInterface\\ChatFrame\\UI-ChatIcon-Blizz:14:14:0:-1|t|cff00ddff" .. bnetDisplayName .. "|r"
+                    coloredAuthor = "|TInterface\\ChatFrame\\UI-ChatIcon-Blizz:14:14:0:-1|t|cff00ddff" .. self:EscapeWhisperText(bnetDisplayName) .. "|r"
                 else
                     -- Use customizable receive color for whisper message text
                     local color = self.settings.whisperReceiveColor or {r = 1.0, g = 0.5, b = 1.0}
@@ -583,7 +567,7 @@ function addon:ShowHistoryDetail(playerKey, displayName)
                     
                     -- Regular whispers: use stored class color if available, default to gold
                     -- Strip realm name from author (Name-Realm -> Name)
-                    local authorDisplayName = author:match("^([^%-]+)") or author
+                    local authorDisplayName = self:EscapeWhisperText(author:match("^([^%-]+)") or author)
                     local classColorHex
                     
                     -- Use stored class token (converted from numeric ID)
@@ -596,18 +580,14 @@ function addon:ShowHistoryDetail(playerKey, displayName)
                     
                     local nameColorHex = classColorHex or "ffd100"  -- Class color or gold
                     -- Format: brackets in message color, name in class color
-                    coloredAuthor = string.format("|Hplayer:%s|h%s[|r|cff%s%s|r%s]:|h", author, messageColor, nameColorHex, authorDisplayName, messageColor)
+                    coloredAuthor = string.format("%s[|r|cff%s%s|r%s]:", messageColor, nameColorHex, authorDisplayName, messageColor)
+                    if author:match("^[^|:%c]+$") then
+                        coloredAuthor = "|Hplayer:" .. author .. "|h" .. coloredAuthor .. "|h"
+                    end
                 end
             end
             
-            -- CRITICAL: Don't use gsub on message - preserve hyperlinks as-is
-            -- Apply emote and speech formatting (this function preserves hyperlinks)
-            local formattedText = self:FormatEmotesAndSpeech(message)
-            -- Trim any leading whitespace so there is exactly one space after the colon
-            formattedText = formattedText:gsub("^%s+", "")
-            
-            -- Format message - concatenate parts WITHOUT string.format to preserve hyperlinks
-            -- Simple concatenation preserves all escape sequences
+            local formattedText = self:FormatWhisperBody(message)
             local formattedMessage = timeString .. " " .. coloredAuthor .. " " .. messageColor .. formattedText .. "|r"
             detailScroll:AddMessage(formattedMessage)
 
@@ -616,13 +596,13 @@ function addon:ShowHistoryDetail(playerKey, displayName)
             local showDivider = false
             
             if nextEntry then
-                local nextTimestamp = nextEntry.t or nextEntry.timestamp
+                local nextTimestamp = self.GetHistoryTimestamp(nextEntry)
                 if GetDayKey(timestamp) ~= GetDayKey(nextTimestamp) then
                     showDivider = true
                 end
             else
                 -- Last message: show divider if older than 6 hours
-                if (time() - timestamp) > (6 * 3600) then
+                if (self:GetHistoryTime() - timestamp) > (6 * 3600) then
                     showDivider = true
                 end
             end

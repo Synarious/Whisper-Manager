@@ -1,7 +1,7 @@
 -- Chat window implementation
 local addon = WhisperManager
 
-local WINDOW_HISTORY_RENDER_LIMIT = 50
+local censoredLineIDs = setmetatable({}, {__mode = "k"})
 
 -- Window behavior has one implementation; UI/Window.lua handles lifecycle events.
 
@@ -64,105 +64,6 @@ local function UpdateInputHeight(inputBox)
     end)
 end
 
-local function GetDayKey(timestamp)
-    if not timestamp then return nil end
-    return date("%Y%m%d", timestamp)
-end
-
-local function GetRelativeDateLabel(timestamp)
-    local now = time()
-    local diff = now - timestamp
-    local dateStr = date("%m/%d/%y", timestamp)
-    
-    local relative = ""
-    if diff < 3600 then
-        relative = math.floor(diff / 60) .. "m ago"
-    elseif diff < 86400 then
-        relative = math.floor(diff / 3600) .. "h ago"
-    elseif diff < 604800 then
-        relative = math.floor(diff / 86400) .. "d ago"
-    elseif diff < 2592000 then
-        relative = math.floor(diff / 604800) .. "w ago"
-    else
-        relative = math.floor(diff / 2592000) .. "mo ago"
-    end
-    
-    return string.format("----- (%s) %s -----", relative, dateStr)
-end
-
-local function AddDateFooter(win, timestamp)
-    if not win or not win.History or not timestamp then return end
-    local label = GetRelativeDateLabel(timestamp)
-    win.History:AddMessage(label, 0.8078, 0.4863, 0.0)
-end
-
-local function FormatMessageForDisplay(win, author, message, timestamp, classToken)
-    -- Hardcoded timestamp color: CE7C00
-    local tsColorHex = "CE7C00"
-    local timeString = "|cff" .. tsColorHex .. date("%H:%M", timestamp) .. "|r"
-
-    local playerName, playerRealm = UnitName("player")
-    local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-    local fullPlayerName = playerName .. "-" .. realm
-    
-    local coloredAuthor
-    local messageColor
-    
-    local isMe = (author == "Me" or author == playerName or author == fullPlayerName
-        or (WhisperManager_CharacterDB and WhisperManager_CharacterDB[author]))
-    
-    if isMe then
-        if win.isBNet then
-            -- Hardcoded BNet Send Color: #007EFF
-            local colorHex = "007EFF"
-            messageColor = "|cff" .. colorHex
-        else
-            -- Hardcoded Whisper Send Color: #D832FF
-            local colorHex = "D832FF"
-            messageColor = "|cff" .. colorHex
-        end
-        
-        local classColor = classToken and RAID_CLASS_COLORS[classToken]
-        if not classColor then
-            local _, playerClass = UnitClass("player")
-            classColor = playerClass and RAID_CLASS_COLORS[playerClass]
-        end
-        local classColorHex = classColor and string.format("%02x%02x%02x", classColor.r * 255, classColor.g * 255, classColor.b * 255) or "ffd100"
-        
-        local displayAuthor = author:match("^([^%-]+)") or playerName
-        local hyperlinkTarget = (author ~= "Me") and author or fullPlayerName
-        coloredAuthor = string.format("|Hplayer:%s|h%s[|r|cff%s%s|r%s]:|h", hyperlinkTarget, messageColor, classColorHex, displayAuthor, messageColor)
-    else
-        if win.isBNet then
-            local bnetDisplayName = win.displayName or author
-            -- Hardcoded BNet Receive Color: #00A8FF
-            local colorHex = "00A8FF"
-            messageColor = "|cff" .. colorHex
-            coloredAuthor = "|TInterface\\ChatFrame\\UI-ChatIcon-Blizz:14:14:0:-1|t|cff00ddff" .. (bnetDisplayName) .. "|r"
-        else
-            -- Hardcoded Whisper Receive Color: #FF80FF
-            local colorHex = "FF80FF"
-            messageColor = "|cff" .. colorHex
-            
-            local authorDisplayName = author:match("^([^%-]+)") or author
-            local classColorHex
-            if classToken then
-                local classColor = RAID_CLASS_COLORS[classToken]
-                if classColor then
-                    classColorHex = string.format("%02x%02x%02x", classColor.r * 255, classColor.g * 255, classColor.b * 255)
-                end
-            end
-            local nameColorHex = classColorHex or "ffd100"
-            coloredAuthor = string.format("|Hplayer:%s|h%s[|r|cff%s%s|r%s]:|h", author, messageColor, nameColorHex, authorDisplayName, messageColor)
-        end
-    end
-
-    local formattedText = addon:FormatEmotesAndSpeech(message)
-    formattedText = formattedText:gsub("^%s+", "")
-
-    return timeString .. " " .. coloredAuthor .. " " .. messageColor .. formattedText .. "|r"
-end
-
 local function CreateTitleBar(win, displayName, baseLevel)
     win.titleBar = CreateFrame("Frame", nil, win, "BackdropTemplate")
     win.titleBar:SetPoint("TOPLEFT", 3, -3)
@@ -177,7 +78,7 @@ local function CreateTitleBar(win, displayName, baseLevel)
     
     win.title = win.titleBar:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     win.title:SetPoint("TOP", win.titleBar, "TOP", 0, -7)
-    win.title:SetText(displayName)
+    win.title:SetText(addon:EscapeWhisperText(displayName))
 end
 
 local function CreateButtons(win, baseLevel)
@@ -191,12 +92,12 @@ local function CreateButtons(win, baseLevel)
         addon:ShowChatExportDialog(win.playerKey, win.displayName, win)
     end)
     win.copyBtn:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Copy Chat History", 1, 1, 1)
-        GameTooltip:AddLine("Click to copy all messages to clipboard", 0.8, 0.8, 0.8, true)
-        GameTooltip:Show()
+        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {
+            {"Copy Chat History", 1, 1, 1},
+            {"Click to copy all messages to clipboard", 0.8, 0.8, 0.8, true},
+        })
     end)
-    win.copyBtn:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
+    win.copyBtn:SetScript("OnLeave", function(self) addon:HideAddonTooltip() end)
 
     -- TRP3 Button
     win.trp3Btn = CreateFrame("Button", nil, win, "BackdropTemplate")
@@ -223,12 +124,12 @@ local function CreateButtons(win, baseLevel)
         end
     end)
     win.trp3Btn:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Open TRP3", 1, 1, 1)
-        GameTooltip:AddLine("Click to open Total RP3 profile for this character.", 0.8, 0.8, 0.8, true)
-        GameTooltip:Show()
+        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {
+            {"Open TRP3", 1, 1, 1},
+            {"Click to open Total RP3 profile for this character.", 0.8, 0.8, 0.8, true},
+        })
     end)
-    win.trp3Btn:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
+    win.trp3Btn:SetScript("OnLeave", function(self) addon:HideAddonTooltip() end)
 
     -- GInvite Button
     win.ginviteBtn = CreateFrame("Button", nil, win, "BackdropTemplate")
@@ -251,12 +152,12 @@ local function CreateButtons(win, baseLevel)
         end
     end)
     win.ginviteBtn:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Send Guild Invite", 1, 1, 1)
-        GameTooltip:AddLine("Click to send a guild invite to this player.", 0.8, 0.8, 0.8, true)
-        GameTooltip:Show()
+        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {
+            {"Send Guild Invite", 1, 1, 1},
+            {"Click to send a guild invite to this player.", 0.8, 0.8, 0.8, true},
+        })
     end)
-    win.ginviteBtn:SetScript("OnLeave", function(self) GameTooltip:Hide() end)
+    win.ginviteBtn:SetScript("OnLeave", function(self) addon:HideAddonTooltip() end)
 
     -- Close Button
     win.closeBtn = CreateFrame("Button", nil, win, "BackdropTemplate")
@@ -310,7 +211,7 @@ local function CreateHistoryFrame(win)
 
             if self.AtTop and self:AtTop() and win.playerKey and WhisperManager_HistoryDB and WhisperManager_HistoryDB[win.playerKey] then
                 local totalMessages = #WhisperManager_HistoryDB[win.playerKey]
-                local currentLimit = win.__wm_historyRenderLimit or 100
+                local currentLimit = math.max(win.__wm_historyLoadedCount or 0, 100)
 
                 if currentLimit < totalMessages and not win.__wm_loadingOlderHistory then
                     win.__wm_loadingOlderHistory = true
@@ -329,47 +230,17 @@ local function CreateHistoryFrame(win)
     end)
     
     win.History:SetScript("OnHyperlinkClick", function(self, link, text, button)
-        if addon:IsSecretValue(link) or addon:IsSecretValue(text) then return end
+        if addon:IsSecretValue(link) or addon:IsSecretValue(text) or type(link) ~= "string" then return end
         addon:DebugMessage("Hyperlink clicked in window:", link, text, button)
         
-        local type, value = link:match("(%a+):(.+)")
-        local isChatFilter = (type == "chatfilter" and value and value:match("^censoredmessage"))
-        local isCensoredMessage = (link:match("^censoredmessage"))
-        
-        if isChatFilter or isCensoredMessage then
-             local lineID
-             if isChatFilter then
-                 local _, id = strsplit(":", value)
-                 lineID = tonumber(id)
-             else
-                 local _, id = strsplit(":", link)
-                 lineID = tonumber(id)
-             end
-             
-             if lineID then
-                 C_ChatInfo.UncensorChatLine(lineID)
-                 local newText = C_ChatInfo.GetChatLineText(lineID)
-                 if addon:IsSecretValue(newText) then return end
-                 if newText and newText ~= "" then
-                     if WhisperManager_HistoryDB and WhisperManager_HistoryDB[win.playerKey] then
-                         local history = WhisperManager_HistoryDB[win.playerKey]
-                         for i = #history, 1, -1 do
-                             if history[i].m and history[i].m:find(link, 1, true) then
-                                 history[i].m = newText
-                                 break
-                             end
-                         end
-                         addon:DisplayHistory(win, win.playerKey)
-                     end
-                 else
-                     addon:Print("Unable to reveal message: The original text is no longer in the game memory (session expired).")
-                 end
-             end
-             return
+        local consumed, revealed = addon:HandleCensoredWhisperLink(win.playerKey, link)
+        if consumed then
+            if revealed then addon:DisplayHistory(win, win.playerKey) end
+            return
         end
-                -- Handle WM's own URL links directly; never route them through Blizzard's
-        -- hyperlink system (see the taint note near the bottom of this file).
-        if link and link:match("^wm_url:") then
+
+        -- Handle addon URLs locally so they never enter Blizzard's hyperlink system.
+        if link:match("^wm_url:") then
             addon:HandleURLClick(link, text, button)
             return
         end
@@ -383,12 +254,10 @@ local function CreateHistoryFrame(win)
     end)
     
     win.History:SetScript("OnHyperlinkEnter", function(self, link, text, button)
-        if addon:IsSecretValue(link) then return end
-        GameTooltip:SetOwner(self, "ANCHOR_CURSOR")
-        GameTooltip:SetHyperlink(link)
-        GameTooltip:Show()
+        if addon:IsSecretValue(link) or not addon:CanShowWhisperLinkTooltip(link) then return end
+        addon:ShowAddonHyperlinkTooltip(self, link)
     end)
-    win.History:SetScript("OnHyperlinkLeave", function(self) GameTooltip:Hide() end)
+    win.History:SetScript("OnHyperlinkLeave", function(self) addon:HideAddonTooltip() end)
 end
 
 function addon:FocusWindow(window)
@@ -551,8 +420,8 @@ function addon:OpenConversation(playerName, skipHistory)
         self:QueueWindowAction("visibility:" .. playerKey, function() self:OpenConversation(playerName, skipHistory) end)
         return false
     end
-    if not skipHistory then self:DisplayHistory(win, playerKey) end
-    if win.title then win.title:SetText("Whisper: " .. (displayName or playerTarget)) end
+    if not skipHistory and not isNewWindow then self:DisplayHistory(win, playerKey) end
+    if win.title then win.title:SetText("Whisper: " .. self:EscapeWhisperText(displayName or playerTarget)) end
     if isNewWindow then
         self:LoadWindowPosition(win)
     end
@@ -573,10 +442,7 @@ function addon:OpenBNetConversation(bnSenderID, displayName, skipHistory)
     end
     
     local playerKey = "bnet_" .. accountInfo.battleTag
-    local accountName = accountInfo.accountName
-    if self:IsSecretValue(accountName) then accountName = nil end
-    if self:IsSecretValue(displayName) then displayName = nil end
-    displayName = accountName or displayName or accountInfo.battleTag
+    displayName = self:GetReadableBNetName(accountInfo, displayName)
     local win = self.windows[playerKey]
     self:CancelWindowAction("visibility:" .. playerKey)
 
@@ -612,8 +478,17 @@ function addon:OpenBNetConversation(bnSenderID, displayName, skipHistory)
         self:QueueWindowAction("visibility:" .. playerKey, function() self:OpenBNetConversation(bnSenderID, displayName, skipHistory) end)
         return false
     end
-    if not skipHistory then self:DisplayHistory(win, playerKey) end
-    if win.title then win.title:SetText("BNet: " .. displayName) end
+    if not skipHistory and not isNewWindow then self:DisplayHistory(win, playerKey) end
+    if win.title then
+        local titleName = self:EscapeWhisperText(displayName)
+        local accountName = accountInfo.accountName
+        -- WoW renders a complete account-name token directly in a FontString.
+        if not self:IsSecretValue(accountName) and type(accountName) == "string"
+            and accountName:match("^|K[^|%c]+|k$") then
+            titleName = accountName
+        end
+        win.title:SetText("BNet: " .. titleName)
+    end
     if isNewWindow then
         self:LoadWindowPosition(win)
     end
@@ -803,7 +678,7 @@ function addon:CreateWindow(playerKey, playerTarget, displayName, isBNet)
     win.Input:SetPoint("TOPRIGHT", win.InputContainer, "TOPRIGHT", -64, -topBottomPadding)
 
     win.Input:SetScript("OnHyperlinkLeave", function(self)
-        GameTooltip:Hide()
+        addon:HideAddonTooltip()
     end)
 
     win.Input:SetScript("OnMouseDown", function(self)
@@ -890,105 +765,7 @@ function addon:CreateWindow(playerKey, playerTarget, displayName, isBNet)
 end
 
 function addon:LoadWindowHistory(win)
-    if not win or not win.History then return end
-    
-    local playerKey = win.playerKey
-    win.History:Clear()
-    win.lastMessageTimestamp = nil
-    win.lastMessageHasSeparator = false
-    
-    if not WhisperManager_HistoryDB or not WhisperManager_HistoryDB[playerKey] then
-        win.History:AddMessage("No message history found.")
-        return
-    end
-    
-    local history = WhisperManager_HistoryDB[playerKey]
-    local historyCount = #history
-    local startIndex = 1
-    if historyCount > WINDOW_HISTORY_RENDER_LIMIT then
-        startIndex = historyCount - WINDOW_HISTORY_RENDER_LIMIT + 1
-    end
-    
-    for i = startIndex, historyCount do
-        local entry = history[i]
-        local timestamp = entry.t or entry.timestamp
-        local author = entry.a or entry.author
-        local message = entry.m or entry.message
-        local classToken = entry.c
-        
-        if timestamp and author and message then
-            local formattedMessage = FormatMessageForDisplay(win, author, message, timestamp, classToken)
-            win.History:AddMessage(formattedMessage)
-            
-            -- Check for divider AFTER this message
-            local nextEntry = history[i+1]
-            local showDivider = false
-            
-            if nextEntry then
-                local nextTimestamp = nextEntry.t or nextEntry.timestamp
-                if GetDayKey(timestamp) ~= GetDayKey(nextTimestamp) then
-                    showDivider = true
-                end
-            else
-                -- Last message: show divider if older than 6 hours
-                if (time() - timestamp) > (6 * 3600) then
-                    showDivider = true
-                end
-            end
-            
-            if showDivider then
-                AddDateFooter(win, timestamp)
-                win.lastMessageHasSeparator = true
-            else
-                win.lastMessageHasSeparator = false
-            end
-            
-            win.lastMessageTimestamp = timestamp
-        end
-    end
-    C_Timer.After(0, function() win.History:ScrollToBottom() end)
-end
-
-function addon:AddMessageToWindow(playerKey, author, message, timestamp)
-    local win = self.windows[playerKey]
-    if not win or not win.History then return end
-    
-    local isBNet = playerKey:match("^bnet_") ~= nil
-    local playerName, playerRealm = UnitName("player")
-    local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-    local fullPlayerName = playerName .. "-" .. realm
-    
-    local classToken = nil
-    if not isBNet and author ~= "Me" and author ~= playerName and author ~= fullPlayerName then
-        local history = WhisperManager_HistoryDB[playerKey]
-        if history and #history > 0 then
-            classToken = history[#history].c
-        end
-    end
-    
-    -- Check if we need to add a divider for the PREVIOUS message
-    if win.lastMessageTimestamp then
-        if GetDayKey(win.lastMessageTimestamp) ~= GetDayKey(timestamp) then
-             if not win.lastMessageHasSeparator then
-                 AddDateFooter(win, win.lastMessageTimestamp)
-                 win.lastMessageHasSeparator = true
-             end
-        else
-             -- Same day, so no separator should be here.
-             -- If one exists (e.g. from >6h rule), we leave it as a session break.
-             win.lastMessageHasSeparator = false
-        end
-    end
-    
-    local formattedMessage = FormatMessageForDisplay(win, author, message, timestamp, classToken)
-    win.History:AddMessage(formattedMessage)
-    
-    win.lastMessageTimestamp = timestamp
-    win.lastMessageHasSeparator = false
-    
-    C_Timer.After(0, function()
-        if win.History then win.History:ScrollToBottom() end
-    end)
+    if win then self:DisplayHistory(win, win.playerKey) end
 end
 
 function addon:SaveWindowPosition(window, saveSize)
@@ -1129,6 +906,15 @@ local function ChatMessageEventFilter(self, event, msg, ...)
     return false
 end
 
+local function RecordWhisper(playerKey, displayName, author, message, classToken, lineID)
+    local entry, rebuild = addon:AddMessageToHistory(playerKey, displayName, author, message, classToken)
+    if entry and type(lineID) == "number"
+        and (message:find("|Hcensoredmessage:", 1, true) or message:find("|Hchatfilter:censoredmessage:", 1, true)) then
+        censoredLineIDs[entry] = lineID
+    end
+    return entry, rebuild
+end
+
 function addon:RegisterChatEvents()
     -- Register chat message filters to suppress whispers handled by our windows
     -- Filtering of default chat is disabled per user request; do not register filters.
@@ -1164,7 +950,7 @@ function addon:RegisterChatEvents()
         elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
             addon:EnforceChatModeRestrictions(false)
         elseif event == "CHAT_MSG_WHISPER" then
-            local message, author, _, _, _, _, _, _, _, _, _, guid = ...
+            local message, author, _, _, _, _, _, _, _, _, lineID, guid = ...
             if IsSecretValue(message) or IsSecretValue(author) or not message then
                 return
             end
@@ -1180,7 +966,7 @@ function addon:RegisterChatEvents()
                 end
             end
 
-            addon:AddMessageToHistory(playerKey, displayName or author, author, message, classToken)
+            local entry, rebuild = RecordWhisper(playerKey, displayName or author, author, message, classToken, lineID)
             
             -- Play notification sound if enabled
             addon:PlayNotificationSound()
@@ -1195,12 +981,9 @@ function addon:RegisterChatEvents()
             elseif not addon:IsChatAutoHidden(playerKey) then
                 addon:OpenConversation(author, true)
             end
-            local window = addon.windows[playerKey]
-            if window then
-                addon:DisplayHistory(window, playerKey)
-            end
+            addon:AddMessageToWindow(playerKey, entry, rebuild)
         elseif event == "CHAT_MSG_WHISPER_INFORM" then
-            local message, target, _, _, _, _, _, _, _, _, _, guid = ...
+            local message, target, _, _, _, _, _, _, _, _, lineID, guid = ...
             if IsSecretValue(message) or IsSecretValue(target) or not message then
                 return
             end
@@ -1227,19 +1010,16 @@ function addon:RegisterChatEvents()
             if not WhisperManager_CharacterDB then WhisperManager_CharacterDB = {} end
             WhisperManager_CharacterDB[fullPlayerName] = true
             
-            addon:AddMessageToHistory(playerKey, displayName or resolvedTarget, fullPlayerName, message, playerClass)
+            local entry, rebuild = RecordWhisper(playerKey, displayName or resolvedTarget, fullPlayerName, message, playerClass, lineID)
 
             if addon:IsSilentModeEnabled() then
                 addon:DebugMessage("Silent Mode active; suppressing auto-open for outgoing whisper:", tostring(resolvedTarget))
             elseif not addon:IsChatAutoHidden(playerKey) then
                 addon:OpenConversation(resolvedTarget, true)
             end
-            local window = addon.windows[playerKey]
-            if window then
-                addon:DisplayHistory(window, playerKey)
-            end
+            addon:AddMessageToWindow(playerKey, entry, rebuild)
         elseif event == "CHAT_MSG_BN_WHISPER" then
-            local message, author, _, _, _, _, _, _, _, _, _, _, bnSenderID = ...
+            local message, author, _, _, _, _, _, _, _, _, lineID, _, bnSenderID = ...
             if IsSecretValue(message) or IsSecretValue(author) or IsSecretValue(bnSenderID) or not message then
                 return
             end
@@ -1256,7 +1036,7 @@ function addon:RegisterChatEvents()
             
             -- Use displayName for history so it's consistent, not the session-based author
             -- BNet whispers don't have class info
-            addon:AddMessageToHistory(playerKey, displayName, displayName, message, nil)
+            local entry, rebuild = RecordWhisper(playerKey, displayName, displayName, message, nil, lineID)
             
             -- Play notification sound if enabled
             addon:PlayNotificationSound()
@@ -1271,12 +1051,9 @@ function addon:RegisterChatEvents()
             elseif not addon:IsChatAutoHidden(playerKey) then
                 addon:OpenBNetConversation(bnSenderID, displayName, true)
             end
-            local window = addon.windows[playerKey]
-            if window then
-                addon:DisplayHistory(window, playerKey)
-            end
+            addon:AddMessageToWindow(playerKey, entry, rebuild)
         elseif event == "CHAT_MSG_BN_WHISPER_INFORM" then
-            local message, _, _, _, _, _, _, _, _, _, _, _, bnSenderID = ...
+            local message, _, _, _, _, _, _, _, _, _, lineID, _, bnSenderID = ...
             if IsSecretValue(message) or IsSecretValue(bnSenderID) or not message then
                 return
             end
@@ -1302,16 +1079,13 @@ function addon:RegisterChatEvents()
             if not WhisperManager_CharacterDB then WhisperManager_CharacterDB = {} end
             WhisperManager_CharacterDB[fullPlayerName] = true
             
-            addon:AddMessageToHistory(playerKey, displayName, fullPlayerName, message, playerClass)
+            local entry, rebuild = RecordWhisper(playerKey, displayName, fullPlayerName, message, playerClass, lineID)
             if addon:IsSilentModeEnabled() then
                 addon:DebugMessage("Silent Mode active; suppressing auto-open for outgoing BNet whisper:", tostring(displayName))
             elseif not addon:IsChatAutoHidden(playerKey) then
                 addon:OpenBNetConversation(bnSenderID, displayName, true)
             end
-            local window = addon.windows[playerKey]
-            if window then
-                addon:DisplayHistory(window, playerKey)
-            end
+            addon:AddMessageToWindow(playerKey, entry, rebuild)
         elseif event == "CHAT_MSG_SYSTEM" then
             local message = ...
             -- System messages in protected content can be secret values; addons
@@ -1354,31 +1128,130 @@ local URL_PATTERNS = {
     "%f[%S]([-%w_%%]+%.[-%w_%%]+%.(%a%a+))",
 }
 
---- Format a URL as a clickable hyperlink
--- @param url string The URL to format
--- @return string Formatted hyperlink with cyan color
-local function FormatURLAsLink(url)
-    if not url or url == "" then return "" end
-    -- Escape % characters
-    url = url:gsub('%%', '%%%%')
-    -- Create a clickable link with custom prefix
-    return "|cff00ffff|Hwm_url:" .. url .. "|h[" .. url .. "]|h|r"
+function addon:EscapeWhisperText(text)
+    return (text:gsub("||", "|"):gsub("|", "||"):gsub("[%z\1-\8\11-\31\127]", ""))
 end
 
---- Convert URLs in text to clickable links
--- @param text string Text to process
--- @return string Text with URLs converted to hyperlinks
-function addon:ConvertURLsToLinks(text)
-    if not text or text == "" then return text end
-    
-    local result = text
-    
-    -- Process each pattern
-    for _, pattern in ipairs(URL_PATTERNS) do
-        result = result:gsub(pattern, FormatURLAsLink)
+local function FormatPlainWhisperText(self, text)
+    text = self:EscapeWhisperText(text)
+
+    local parts
+    local plainStart = 1
+    for position, word in text:gmatch("()(%S+)") do
+        if not word:find("[|%c]") and word:find("[.:@]") then
+            for _, pattern in ipairs(URL_PATTERNS) do
+                local first, last, url = word:find(pattern)
+                if first then
+                    parts = parts or {}
+                    parts[#parts + 1] = self:FormatEmotesAndSpeech(text:sub(plainStart, position + first - 2))
+                    parts[#parts + 1] = "|cff00ffff|Hwm_url:" .. url .. "|h[" .. url .. "]|h|r"
+                    plainStart = position + last
+                    break
+                end
+            end
+        end
     end
-    
-    return result
+    if not parts then return self:FormatEmotesAndSpeech(text) end
+    parts[#parts + 1] = self:FormatEmotesAndSpeech(text:sub(plainStart))
+    return table.concat(parts)
+end
+
+local dataLinkTypes = {
+    achievement = true, azessence = true, battlepet = true, battlePetAbil = true, currency = true,
+    enchant = true, garrfollower = true, garrmission = true, housingdecor = true,
+    illusion = true, instancelock = true, item = true, journal = true, keystone = true,
+    mount = true, quest = true, spell = true, talent = true, transmogappearance = true,
+    transmogillusion = true, transmogset = true, worldmap = true, worldquest = true,
+}
+
+local function CensoredLineID(link)
+    return tonumber(link:match("^censoredmessage:(%d+)$")
+        or link:match("^chatfilter:censoredmessage:(%d+)$"))
+end
+
+local function IsDataLink(kind, payload)
+    return dataLinkTypes[kind] and (payload:match("^%d+$") or payload:match("^%d+:[%w_:.%-]*$"))
+end
+
+local function IsSupportedLink(kind, payload)
+    if kind == "player" then
+        return payload:match("^[^%s|:]+$") or payload:match("^[^%s|:]+:%d+:[%w_]+:[^|%c]*$")
+    end
+    if kind == "censoredmessage" or kind == "chatfilter" then
+        return CensoredLineID(kind .. ":" .. payload) ~= nil
+    end
+    return IsDataLink(kind, payload)
+end
+
+function addon:CanShowWhisperLinkTooltip(link)
+    if type(link) ~= "string" then return false end
+    local kind, payload = link:match("^([%w_]+):([^|%c]+)$")
+    return kind and IsDataLink(kind, payload)
+end
+
+local function ReadWhisperToken(text, position)
+    local privacyEnd = text:match("^|K[qp]%d+|k()", position)
+    if privacyEnd then return privacyEnd end
+
+    -- Preserve presentation-only color markup so Blizzard notices (like the
+    -- censored whisper warning) keep their formatting instead of showing raw codes.
+    local colorEnd = text:match("^|c%x%x%x%x%x%x%x%x()", position)
+        or text:match("^|cnIQ%d+:()", position)
+        or text:match("^|r()", position)
+    if colorEnd then return colorEnd end
+
+    -- Hyperlink display text may contain its own formatting escapes, e.g. the
+    -- censored message link "|Hcensoredmessage:123|h |W[Show Message]|w|h".
+    local kind, payload, linkEnd = text:match("^|H([%w_]+):([^|%c]+)|h([^%c]-)|h()", position)
+    if not kind or not IsSupportedLink(kind, payload) then return end
+    return linkEnd
+end
+
+function addon:FormatWhisperBody(message)
+    message = message:gsub("^%s+", "")
+    local position = message:find("|", 1, true)
+    if not position then return FormatPlainWhisperText(self, message) end
+    local pieces = {}
+    local plainStart = 1
+    while position do
+        if message:sub(position, position + 1) == "||" then
+            position = message:find("|", position + 2, true)
+        else
+            local nextPosition = ReadWhisperToken(message, position)
+            if nextPosition then
+                if position > plainStart then
+                    pieces[#pieces + 1] = FormatPlainWhisperText(self, message:sub(plainStart, position - 1))
+                end
+                pieces[#pieces + 1] = message:sub(position, nextPosition - 1)
+                plainStart = nextPosition
+            end
+            position = message:find("|", nextPosition or position + 1, true)
+        end
+    end
+    pieces[#pieces + 1] = FormatPlainWhisperText(self, message:sub(plainStart))
+    return table.concat(pieces)
+end
+
+function addon:HandleCensoredWhisperLink(playerKey, link)
+    local lineID = CensoredLineID(link)
+    if not lineID then return false end
+    local history = WhisperManager_HistoryDB and WhisperManager_HistoryDB[playerKey]
+    for i = history and #history or 0, 1, -1 do
+        local entry = history[i]
+        local text = censoredLineIDs[entry] == lineID and (entry.m or entry.message)
+        if text and text:find("|H" .. link .. "|h", 1, true) then
+            C_ChatInfo.UncensorChatLine(lineID)
+            local revealed = C_ChatInfo.GetChatLineText(lineID)
+            if not self:IsSecretValue(revealed) and revealed and revealed ~= "" then
+                entry.m = revealed
+                censoredLineIDs[entry] = nil
+                return true, true
+            end
+            break
+        end
+    end
+    self:Print("Unable to reveal message: the original text is no longer available in this session.")
+    return true, false
 end
 
 --- Extract plain URL from hyperlink

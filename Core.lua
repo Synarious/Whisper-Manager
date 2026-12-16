@@ -16,7 +16,7 @@ addon.deferredWindowActions = {}; -- Keyed, coalesced protected-frame work
 addon.initialized = false;
 
 -- Constants
-addon.MAX_HISTORY_LINES = 1000;
+addon.MAX_HISTORY_LINES = 2500;
 addon.CHAT_MAX_LETTERS = 500;
 addon.WHISPER_CHUNK_BYTES = 245;
 addon.RECENT_CHAT_EXPIRY = 72 * 60 * 60;  -- 72 hours in seconds
@@ -184,10 +184,10 @@ function addon:Initialize()
     if WhisperManager_HistoryDB then
         local charactersFound = 0
         for playerKey, history in pairs(WhisperManager_HistoryDB) do
-            if playerKey ~= "__schema" and playerKey:match("^bnet_") and type(history) == "table" then
+            if type(playerKey) == "string" and playerKey:match("^bnet_") and type(history) == "table" then
                 for _, entry in ipairs(history) do
-                    local author = entry.a or entry.author
-                    if author and author:match("^[^|]+%-[^|]+$") and not author:match("|K") then
+                    local author = type(entry) == "table" and (entry.a or entry.author)
+                    if type(author) == "string" and author:match("^[^|]+%-[^|]+$") and not author:match("|K") then
                         if not WhisperManager_CharacterDB[author] then
                             WhisperManager_CharacterDB[author] = true
                             charactersFound = charactersFound + 1
@@ -1116,8 +1116,10 @@ function addon:SetupHooks()
                 local battleTagLower = strlower(accountInfo.battleTag)
                 local battleTagName = accountInfo.battleTag:match("^([^#]+)")
                 local battleTagNameLower = battleTagName and strlower(battleTagName) or nil
-                local name = addon:GetReadableBNetName(accountInfo)
-                local accountNameLower = strlower(name)
+                -- Blizzard's whisper action may use the opaque account-name token as its target.
+                local accountName = accountInfo.accountName
+                local accountNameLower = not addon:IsSecretValue(accountName) and type(accountName) == "string"
+                    and strlower(accountName)
 
                 if tokenLower == battleTagLower or tokenLower == battleTagNameLower or tokenLower == accountNameLower then
                     return BuildResult(accountInfo)
@@ -1254,16 +1256,15 @@ function addon:RegisterCoreEvents()
             addon:CreateFloatingButton()
             addon:UpdateFloatingButtonUnreadStatus() -- Restore unread status on login
             
-            addon:RunHistoryRetentionCleanup()
-            
-            C_Timer.NewTicker(86400, function()
-                addon:RunHistoryRetentionCleanup()
-            end)
-            
             -- Register Chat Events (now in Chat.lua)
             if addon.RegisterChatEvents then
                 addon:RegisterChatEvents()
             end
+
+            addon:RunHistoryRetentionCleanup(true)
+            C_Timer.NewTicker(86400, function()
+                addon:RunHistoryRetentionCleanup(true)
+            end)
 
             addon:EnsureWhisperVisibleInDefaultTab()
             C_Timer.After(1, function()

@@ -348,13 +348,11 @@ local function CreateColorPicker(parent, label, settingKey, x, y)
     end)
     
     colorSwatch:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Click to change color", 1, 1, 1)
-        GameTooltip:Show()
+        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {{"Click to change color", 1, 1, 1}})
     end)
     
     colorSwatch:SetScript("OnLeave", function(self)
-        GameTooltip:Hide()
+        addon:HideAddonTooltip()
     end)
     
     return colorSwatch
@@ -424,13 +422,11 @@ local function CreateColorAlphaPicker(parent, label, colorKey, alphaKey, x, y, a
     end)
     
     colorSwatch:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Click to change color and transparency", 1, 1, 1)
-        GameTooltip:Show()
+        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {{"Click to change color and transparency", 1, 1, 1}})
     end)
     
     colorSwatch:SetScript("OnLeave", function(self)
-        GameTooltip:Hide()
+        addon:HideAddonTooltip()
     end)
     
     return colorSwatch
@@ -585,7 +581,8 @@ function addon:SaveSpawnSettingsFromPreview()
 end
 
 function addon:CreateSettingsFrame()
-    local frame = CreateFrame("Frame", "WhisperManager_Settings", UIParent, "BackdropTemplate")
+    local frame = CreateFrame("Frame", "WhisperManager_Settings", UIParent,
+        "BackdropTemplate,WhisperManager_KeyboardInputTemplate")
     frame:SetSize(500, 700)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("DIALOG")
@@ -604,7 +601,6 @@ function addon:CreateSettingsFrame()
     frame:SetBackdropBorderColor(0.4, 0.4, 0.4, 1)
     frame:Hide()
     
-    -- ESC key handling - don't use UISpecialFrames to avoid conflicts
     frame:SetScript("OnKeyDown", function(self, key)
         if key == "ESCAPE" then
             self:Hide()
@@ -615,7 +611,6 @@ function addon:CreateSettingsFrame()
             addon.spawnPreviewWindow:Hide()
         end
     end)
-    frame:SetPropagateKeyboardInput(true)
     
     -- Title
     frame.title = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
@@ -987,8 +982,8 @@ function addon:CreateSettingsFrame()
             info.func = function(self)
                 addon:SetSetting("historyRetentionMode", self.value)
                 UIDropDownMenu_SetSelectedValue(retentionDropdown, self.value)
-                -- Run cleanup immediately when mode changes
-                addon:RunHistoryRetentionCleanup()
+                -- Apply the new policy in batches.
+                addon:RunHistoryRetentionCleanup(true)
             end
             info.checked = (addon:GetSetting("historyRetentionMode") == mode.value)
             UIDropDownMenu_AddButton(info, level)
@@ -1002,7 +997,7 @@ function addon:CreateSettingsFrame()
     retentionInfo:SetPoint("TOPLEFT", 10, yOffset)
     retentionInfo:SetPoint("TOPRIGHT", -10, yOffset)
     retentionInfo:SetJustifyH("LEFT")
-    retentionInfo:SetText("Automatic cleanup keeps your saved history lean. The N most recent messages with each person are protected for the specified time. Older messages are deleted after the shorter time limit. Cleanup runs on login and once per day.")
+    retentionInfo:SetText("History keeps up to 2,500 messages per conversation and 50,000 across your account. Above the account limit, it removes entire conversations starting with the least recent. Age cleanup runs on login and once per day.")
     retentionInfo:SetTextColor(0.7, 0.7, 0.7)
     yOffset = yOffset - 60
     

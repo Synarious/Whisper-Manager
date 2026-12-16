@@ -90,11 +90,23 @@ end
 local queue, current = {}, nil
 local recoveryQueue = {}
 local pump
+local queuePaused = false
+
+local function pauseQueue()
+    queuePaused = true
+    C_Timer.After(0.5, function()
+        queuePaused = false
+        pump()
+    end)
+end
 
 local function fail(job, reason)
     if job.finished then return end
     job.finished = true
-    if current == job then current = nil end
+    if current == job then
+        current = nil
+        pauseQueue()
+    end
     job.win.whisperSendPending = nil
     local remaining = {}
     for i = job.index, #job.chunks do remaining[#remaining + 1] = job.chunks[i] end
@@ -109,7 +121,6 @@ local function fail(job, reason)
         addon.lastFailedWhisperWindow = job.win
         addon:Print("|cffff8800" .. reason .. " Clear the new draft, then use /wmgr recover to restore unconfirmed text. Check chat before retrying.|r")
     end
-    C_Timer.After(0.5, pump)
 end
 
 function addon:RecoverUnsentWhisper()
@@ -142,6 +153,11 @@ function addon:RecoverUnsentWhisper()
     self:Print("Restored the unconfirmed whisper draft.")
 end
 
+local function foreverWhisperName(target)
+    -- Forever exposes backend realm IDs in character names but routes whispers by name alone.
+    return target:match("^(.+)[%- ]CAMWOW%u+%d+Realm%d+%u*$")
+end
+
 local function dispatch(job)
     local reason = addon:GetWhisperRestrictionReason()
     if reason then fail(job, reason); return end
@@ -149,7 +165,8 @@ local function dispatch(job)
     job.awaitingConfirmation = true
     local ok, result = pcall(function()
         if job.win.isBNet then return C_BattleNet.SendWhisper(job.target, job.chunks[index]) end
-        return C_ChatInfo.SendChatMessage(job.chunks[index], "WHISPER", nil, job.target)
+        local recipient = foreverWhisperName(job.target) or job.target
+        return C_ChatInfo.SendChatMessage(job.chunks[index], "WHISPER", nil, recipient)
     end)
     if not ok or result == false then
         fail(job, "Whisper could not be sent.")
@@ -161,7 +178,7 @@ local function dispatch(job)
 end
 
 pump = function()
-    if current or #queue == 0 then return end
+    if current or queuePaused or #queue == 0 then return end
     current = table.remove(queue, 1)
     dispatch(current)
 end
@@ -199,14 +216,20 @@ end
 function addon:ConfirmQueuedWhisper(playerKey, text)
     if self:IsSecretValue(playerKey) or self:IsSecretValue(text) then return end
     local job = current
-    if not job or not job.awaitingConfirmation or not self:AreConversationKeysEqual(job.win.playerKey, playerKey)
-        or job.chunks[job.index] ~= text then return end
+    if not job or not job.awaitingConfirmation or job.chunks[job.index] ~= text then return end
+    local matches = self:AreConversationKeysEqual(job.win.playerKey, playerKey)
+    if not matches and not job.win.isBNet and type(playerKey) == "string" then
+        local recipient = foreverWhisperName(job.target)
+        matches = recipient and self:AreConversationKeysEqual(
+            "c_" .. recipient, foreverWhisperName(playerKey) or playerKey)
+    end
+    if not matches then return end
     job.awaitingConfirmation = false
     job.index = job.index + 1
     if job.index > #job.chunks then
         job.win.whisperSendPending = nil
         current = nil
-        C_Timer.After(0.5, pump)
+        pauseQueue()
     else
         local index = job.index
         C_Timer.After(0.5, function()
@@ -217,8 +240,11 @@ end
 
 function addon:FailQueuedWhisper(target)
     local job = current
-    if not job or job.win.isBNet then return end
-    if self.StripRealmFromName(target):lower() == self.StripRealmFromName(job.target):lower() then
+    if not job or job.win.isBNet or self:IsSecretValue(target) or type(target) ~= "string" then return end
+    local _, resolvedTarget = self:ResolvePlayerIdentifiers(target)
+    local recipient = foreverWhisperName(job.target)
+    if self:AreConversationKeysEqual(resolvedTarget, job.target)
+        or (recipient and self:AreConversationKeysEqual(foreverWhisperName(target) or target, recipient)) then
         fail(job, "Whisper recipient is offline or unavailable.")
     end
 end

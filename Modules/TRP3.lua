@@ -79,6 +79,16 @@ function addon:SetupTRP3Integration(TRP3_API)
         return false
     end
 
+    local function FormatProfileIcon(asset)
+        if type(asset) == "string" then
+            if not asset:match("^[%w_\\%-]+$") then return end
+        elseif type(asset) ~= "number" or asset <= 0 then
+            return
+        end
+        local ok, texture = pcall(icon, asset, 15)
+        if ok then return texture end
+    end
+
     --- Get RP name for a character (plain text, no color codes)
     local function GetRPName(charName)
         if not charName or charName == "" or SafeIsOOC() then return nil end
@@ -105,6 +115,7 @@ function addon:SetupTRP3Integration(TRP3_API)
     local function GetRPNameWithColor(charName)
         local rpName = GetRPName(charName)
         if not rpName then return nil end
+        rpName = addon:EscapeWhisperText(rpName)
 
         -- Parse name and realm from input
         local name, realm = charName:match("^([^%-]+)%-?(.*)$")
@@ -186,8 +197,8 @@ function addon:SetupTRP3Integration(TRP3_API)
             if okCfg and showIcon then
                 local success, info = pcall(getCharacterInfo, unitID)
                 if success and info and info.characteristics and info.characteristics.IC then
-                    local okIcon, iconText = pcall(icon, info.characteristics.IC, 15)
-                    if okIcon and iconText then
+                    local iconText = FormatProfileIcon(info.characteristics.IC)
+                    if iconText then
                         rpName = iconText .. " " .. rpName
                     end
                 end
@@ -242,6 +253,7 @@ function addon:SetupTRP3Integration(TRP3_API)
     local function GetMyRPNameWithColor()
         local name = GetMyRPName()
         if not name then return nil end
+        name = addon:EscapeWhisperText(name)
         if not getCurrentUser then return name end
 
         -- Use the current user Player object
@@ -279,8 +291,8 @@ function addon:SetupTRP3Integration(TRP3_API)
             if okCfg and showIcon then
                 local okChar, characterData = pcall(getPlayerCharacterData)
                 if okChar and characterData and characterData.characteristics and characterData.characteristics.IC then
-                    local okIcon, iconText = pcall(icon, characterData.characteristics.IC, 15)
-                    if okIcon and iconText then
+                    local iconText = FormatProfileIcon(characterData.characteristics.IC)
+                    if iconText then
                         name = iconText .. " " .. name
                     end
                 end

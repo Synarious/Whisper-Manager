@@ -9,9 +9,11 @@ lua.execute(r'''
 WhisperManager={CHAT_MAX_LETTERS=500, WHISPER_CHUNK_BYTES=245}
 function strlenutf8(s) local _,n=s:gsub('[^\128-\191]',''); return n end
 function InCombatLockdown() return false end
+function GetRealmName() return 'Realm' end
+function Ambiguate(name) return name end
 local a=WhisperManager
 a.Print=function(self,s) self.lastNotice=s end
-a.StripRealmFromName=function(s) return s:match('^[^-]+') end
+a.TrimWhitespace=function(self,s) return s:match('^%s*(.-)%s*$') end
 sent={}; timers={}
 C_Timer={After=function(delay,fn) timers[#timers+1]={delay=delay,fn=fn} end}
 C_ChatInfo={SendChatMessage=function(text,kind,lang,target)
@@ -33,6 +35,7 @@ function advanceShortTimer()
 end
 ''')
 lua.execute((ROOT/'Modules/RuntimeSafety.lua').read_text())
+lua.execute((ROOT/'Modules/Data.lua').read_text())
 lua.execute((ROOT/'Modules/MessageSender.lua').read_text())
 split=lua.eval('function(text) return WhisperManager:SplitWhisperMessage(text) end')
 examples=[
@@ -97,7 +100,9 @@ assert(a:SendComposedWhisper(w,text))
 a:ConfirmQueuedWhisper(w.playerKey,sent[4].text)
 advanceShortTimer()
 assert(#sent==5)
-a:FailQueuedWhisper('Friend-Realm')
+a:FailQueuedWhisper('Friend-OtherRealm')
+assert(w.whisperSendPending and w.Input.text=='')
+a:FailQueuedWhisper('friend')
 assert(not w.whisperSendPending and w.Input.text==sent[5].text)
 advanceShortTimer()
 -- Over-limit input never reaches the API.
@@ -141,6 +146,39 @@ advanceShortTimer()
 assert(#sent==previous+2 and sent[#sent].target=='Other-Realm')
 a:ConfirmQueuedWhisper(new.playerKey,sent[#sent].text)
 assert(not new.whisperSendPending and new.Input.text=='')
-
+-- Newly submitted jobs must wait out the pause after confirmation or failure.
+local remote=window('c_Friend-OtherRealm','Friend-OtherRealm',false)
+local beforePause=#sent
+remote.Input.text='after confirmation'
+assert(a:SendComposedWhisper(remote,remote.Input.text))
+assert(#sent==beforePause and remote.whisperSendPending)
+advanceShortTimer()
+assert(#sent==beforePause+1 and sent[#sent].target==remote.playerTarget)
+a:FailQueuedWhisper('Friend')
+assert(remote.whisperSendPending)
+a:FailQueuedWhisper('FRIEND-OTHERREALM')
+assert(not remote.whisperSendPending and remote.Input.text=='after confirmation')
+new.Input.text='after failure'
+assert(a:SendComposedWhisper(new,new.Input.text))
+assert(#sent==beforePause+1 and new.whisperSendPending)
+advanceShortTimer()
+assert(#sent==beforePause+2 and sent[#sent].target==new.playerTarget)
+a:ConfirmQueuedWhisper(new.playerKey,sent[#sent].text)
+assert(not new.whisperSendPending)
+advanceShortTimer()
+-- Forever routes by the full character name, including the surname when present.
+local forever = window('c_Vickie-CAMWOWUS1Realm10RP', 'Vickie-CAMWOWUS1Realm10RP', false)
+assert(a:SendComposedWhisper(forever, 'hello'))
+assert(sent[#sent].target == 'Vickie')
+a:ConfirmQueuedWhisper('c_Vickie', 'hello')
+assert(not forever.whisperSendPending)
+advanceShortTimer()
+local surname = window('c_Bolf Ashenbraid-CAMWOWUS1Realm10RP', 'Bolf Ashenbraid CAMWOWUS1Realm10RP', false)
+assert(a:SendComposedWhisper(surname, 'party invite?'))
+assert(sent[#sent].target == 'Bolf Ashenbraid')
+a:FailQueuedWhisper('Bolf')
+assert(surname.whisperSendPending)
+a:FailQueuedWhisper('Bolf Ashenbraid')
+assert(not surname.whisperSendPending and surname.Input.text == 'party invite?')
 ''')
-print('Passed: emote/OOC/nested/mixed splitting, UTF-8, links, unmatched markers, 500-character cap, confirmation ordering, offline/timeout recovery, Battle.net failures and draft preservation.')
+print('Passed: emote/OOC/nested/mixed splitting, UTF-8, links, unmatched markers, 500-character cap, confirmation ordering, queue pacing, realm-aware offline/timeout recovery, Battle.net failures and draft preservation.')
