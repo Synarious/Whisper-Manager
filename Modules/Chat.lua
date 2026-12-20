@@ -1202,7 +1202,9 @@ local function ReadWhisperToken(text, position)
 
     -- Hyperlink display text may contain its own formatting escapes, e.g. the
     -- censored message link "|Hcensoredmessage:123|h |W[Show Message]|w|h".
-    local kind, payload, linkEnd = text:match("^|H([%w_]+):([^|%c]+)|h([^%c]-)|h()", position)
+    -- The display text is wrapped in its own capture; the trailing "()" returns
+    -- the position just past the link.
+    local kind, payload, _, linkEnd = text:match("^|H([%w_]+):([^|%c]+)|h([^%c]-)|h()", position)
     if not kind or not IsSupportedLink(kind, payload) then return end
     return linkEnd
 end
