@@ -15,6 +15,7 @@ VERSION = re.compile(
     r"(?P<base>\d+(?:\.\d+)+)(?:-?(?P<channel>alpha|beta|a|b)(?P<serial>\d*))?",
     re.IGNORECASE,
 )
+MEDIA_EXTENSIONS = {".tga", ".blp", ".png", ".jpg", ".jpeg", ".ogg", ".mp3", ".wav", ".ttf", ".otf"}
 
 
 def parse_version(value):
@@ -64,9 +65,8 @@ def runtime_files(root):
                     visit(target.relative_to(root).as_posix())
 
     visit(TOC)
-    media_extensions = {".tga", ".blp", ".png", ".jpg", ".jpeg", ".ogg", ".mp3", ".wav", ".ttf", ".otf"}
     for path in (root / "Media").rglob("*"):
-        if path.is_file() and path.suffix.lower() in media_extensions:
+        if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS:
             visit(path.relative_to(root).as_posix())
     if not (root / "LICENSE").is_file():
         raise ValueError("LICENSE is required")

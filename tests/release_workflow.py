@@ -42,8 +42,9 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn("UI/Settings.lua", files)
             self.assertIn("Media/IconClose.tga", files)
             self.assertNotIn("Modules/Utils.lua", files)  # Not loaded by the addon.
+            allowed_suffixes = release.MEDIA_EXTENSIONS | {".lua", ".xml", ".toc"}
             for name in files - {"LICENSE"}:
-                self.assertIn(Path(name).suffix.lower(), {".lua", ".xml", ".toc", ".tga"})
+                self.assertIn(Path(name).suffix.lower(), allowed_suffixes)
             self.assertEqual((destination / release.TOC).read_bytes(), (ROOT / release.TOC).read_bytes())
 
     def test_tag_build_does_not_bump_and_mismatch_is_rejected(self):
