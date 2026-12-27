@@ -103,7 +103,9 @@ assert(#sent==5)
 a:FailQueuedWhisper('Friend-OtherRealm')
 assert(w.whisperSendPending and w.Input.text=='')
 a:FailQueuedWhisper('friend')
-assert(not w.whisperSendPending and w.Input.text==sent[5].text)
+-- Recovery restores the original unsplit source slice, not the synthetic
+-- leading formatting marker added to the dispatched chunk.
+assert(not w.whisperSendPending and w.Input.text==sent[5].text:sub(2))
 advanceShortTimer()
 -- Over-limit input never reaches the API.
 assert(not a:SendComposedWhisper(w,string.rep('z',501)))

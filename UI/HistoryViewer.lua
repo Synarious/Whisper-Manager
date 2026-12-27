@@ -204,7 +204,7 @@ function addon:CreateHistoryFrame()
     -- Export button for detail view
     frame.exportBtn = CreateFrame("Button", nil, frame.detailFrame)
     frame.exportBtn:SetSize(85, 30)
-    frame.exportBtn:SetPoint("TOPRIGHT", 25, -6)
+    frame.exportBtn:SetPoint("TOPRIGHT", -25, -6)
     frame.exportBtn:SetNormalFontObject("GameFontNormal")
     frame.exportBtn:SetHighlightFontObject("GameFontHighlight")
     frame.exportBtn:SetText("Export")
@@ -248,17 +248,44 @@ function addon:CreateHistoryFrame()
     frame.detailScrollBar:SetValueStep(1)
     frame.detailScrollBar:SetValue(0)
     frame.detailScrollBar:SetWidth(16)
+    local function SyncDetailScrollBar()
+        local bar = frame.detailScrollBar
+        local scroll = frame.detailScrollFrame
+        if not bar or not scroll or type(scroll.GetScrollOffset) ~= "function" then return end
+        local ok, offset = pcall(scroll.GetScrollOffset, scroll)
+        if not ok or type(offset) ~= "number" then return end
+        local _, maxValue = bar:GetMinMaxValues()
+        maxValue = tonumber(maxValue) or 0
+        local value = math.max(0, math.min(maxValue, maxValue - math.floor(offset)))
+        if bar.GetValue and bar:GetValue() ~= value then
+            bar:SetValue(value)
+        elseif not bar.GetValue then
+            bar:SetValue(value)
+        end
+    end
+
     frame.detailScrollBar:SetScript("OnValueChanged", function(self, value)
         -- Invert the scroll direction: scrollbar at bottom = scroll offset 0 (showing most recent)
         local _, maxValue = self:GetMinMaxValues()
-        local invertedValue = maxValue - value
-        frame.detailScrollFrame:SetScrollOffset(math.floor(invertedValue))
+        maxValue = tonumber(maxValue) or 0
+        local invertedValue = maxValue - (tonumber(value) or 0)
+        frame.detailScrollFrame:SetScrollOffset(math.max(0, math.floor(invertedValue)))
     end)
     
     -- Update scrollbar range when messages are displayed
     frame.detailScrollBar.UpdateRange = function()
-        local numMessages = frame.detailScrollFrame:GetNumMessages()
-        local maxScroll = math.max(0, numMessages)
+        local scroll = frame.detailScrollFrame
+        local maxScroll = 0
+        if type(scroll.GetMaxScrollRange) == "function" then
+            local ok, value = pcall(scroll.GetMaxScrollRange, scroll)
+            if ok and type(value) == "number" then
+                maxScroll = math.max(0, math.floor(value))
+            end
+        end
+        if maxScroll == 0 and type(scroll.GetNumMessages) == "function" then
+            local ok, count = pcall(scroll.GetNumMessages, scroll)
+            if ok and type(count) == "number" then maxScroll = math.max(0, count) end
+        end
         frame.detailScrollBar:SetMinMaxValues(0, maxScroll)
         -- Set scrollbar to bottom position (value = maxScroll means bottom of scrollbar)
         frame.detailScrollBar:SetValue(maxScroll)
@@ -302,10 +329,11 @@ function addon:CreateHistoryFrame()
     frame.detailScrollFrame:EnableMouseWheel(true)
     frame.detailScrollFrame:SetScript("OnMouseWheel", function(self, delta)
         if delta > 0 then
-            self:ScrollUp()
+            if type(self.ScrollUp) == "function" then self:ScrollUp() end
         else
-            self:ScrollDown()
+            if type(self.ScrollDown) == "function" then self:ScrollDown() end
         end
+        SyncDetailScrollBar()
     end)
     
     -- When shown, ensure this frame receives keyboard input and is focused
@@ -316,8 +344,6 @@ function addon:CreateHistoryFrame()
         if self.searchBox and type(self.searchBox.ClearFocus) == "function" then
             pcall(function() self.searchBox:ClearFocus() end)
         end
-        -- Clear global keyboard focus (nil) to ensure our frame's OnKeyDown receives keys
-        pcall(function() SetKeyboardFocus(nil) end)
     end)
 
     addon:RegisterThemeFrame(frame, "history")
@@ -461,12 +487,16 @@ function addon:ShowHistoryDetail(playerKey, displayName)
     
     local history = WhisperManager_HistoryDB[playerKey]
     detailScroll:SetMaxLines(#history * 2 + 1)
-    local playerName, playerRealm = UnitName("player")
-    local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-    local fullPlayerName = playerName .. "-" .. realm
+    local fullPlayerName = self.GetFullPlayerName and self:GetFullPlayerName() or nil
+    local playerName = fullPlayerName and fullPlayerName:match("^([^%-]+)") or nil
     
     -- Determine if this is a BNet conversation
     local isBNet = playerKey:match("^bnet_") ~= nil
+    local formatWindow = {
+        isBNet = isBNet,
+        playerDisplay = displayName,
+        playerKey = playerKey,
+    }
     
     local function GetDayKey(timestamp)
         if not timestamp then return nil end
@@ -494,101 +524,9 @@ function addon:ShowHistoryDetail(playerKey, displayName)
     end
     
     for i, entry in ipairs(history) do
-        local timestamp = self.GetHistoryTimestamp(entry)
-        local author = timestamp and (entry.a or entry.author)
-        local message = timestamp and (entry.m or entry.message)
-        -- Convert numeric class ID to class token
-        local classToken = nil
-        if timestamp and entry.c then
-            classToken = addon.CLASS_ID_TO_TOKEN[entry.c]
-        end
-        
-        -- Resolve BNet IDs (|KpXX|k) to display names for BNet conversations
-        if isBNet and type(author) == "string" then
-            author = addon:ResolveBNetID(author, playerKey)
-        end
-        
-        if timestamp and type(author) == "string" and type(message) == "string" then
-            -- Timestamp with customizable color
-            local tsColor = self.settings.timestampColor or {r = 0.8078, g = 0.4863, b = 0.0}
-            local tsColorHex = string.format("%02x%02x%02x", tsColor.r * 255, tsColor.g * 255, tsColor.b * 255)
-            local timeString = "|cff" .. tsColorHex .. date("%H:%M", timestamp) .. "|r"
-            
-            local coloredAuthor
-            local messageColor
-            if author == "Me" or author == playerName or author == fullPlayerName
-                or (WhisperManager_CharacterDB and WhisperManager_CharacterDB[author]) then
-                -- Use customizable send color for message text
-                if isBNet then
-                    local color = self.settings.bnetSendColor or {r = 0.0, g = 0.66, b = 1.0}
-                    local colorHex = string.format("%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
-                    messageColor = "|cff" .. colorHex
-                else
-                    local color = self.settings.whisperSendColor or {r = 1.0, g = 0.5, b = 1.0}
-                    local colorHex = string.format("%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
-                    messageColor = "|cff" .. colorHex
-                end
-                
-                -- Use stored class token if available, fall back to current player class
-                local classColor = classToken and RAID_CLASS_COLORS[classToken]
-                if not classColor then
-                    local _, playerClass = UnitClass("player")
-                    classColor = playerClass and RAID_CLASS_COLORS[playerClass]
-                end
-                local classColorHex
-                if classColor then
-                    classColorHex = string.format("%02x%02x%02x", classColor.r * 255, classColor.g * 255, classColor.b * 255)
-                else
-                    classColorHex = "ffd100"
-                end
-                -- Extract display name from stored author, fall back to current player name
-                local displayAuthor = self:EscapeWhisperText(author:match("^([^%-]+)") or playerName)
-                local hyperlinkTarget = (author ~= "Me") and author or fullPlayerName
-                -- Format: brackets in message color, name in class color
-                coloredAuthor = string.format("%s[|r|cff%s%s|r%s]:", messageColor, classColorHex, displayAuthor, messageColor)
-                if hyperlinkTarget:match("^[^|:%c]+$") then
-                    coloredAuthor = "|Hplayer:" .. hyperlinkTarget .. "|h" .. coloredAuthor .. "|h"
-                end
-            else
-                -- Color based on whisper type (receive)
-                if isBNet then
-                    -- Use the display name for BNet
-                    local bnetDisplayName = displayName or author
-                    -- For BNet, use a fixed color for the name (cyan) - BNet names aren't clickable in the same way
-                    local color = self.settings.bnetReceiveColor or {r = 0.0, g = 0.66, b = 1.0}
-                    local colorHex = string.format("%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
-                    messageColor = "|cff" .. colorHex
-                    coloredAuthor = "|TInterface\\ChatFrame\\UI-ChatIcon-Blizz:14:14:0:-1|t|cff00ddff" .. self:EscapeWhisperText(bnetDisplayName) .. "|r"
-                else
-                    -- Use customizable receive color for whisper message text
-                    local color = self.settings.whisperReceiveColor or {r = 1.0, g = 0.5, b = 1.0}
-                    local colorHex = string.format("%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
-                    messageColor = "|cff" .. colorHex
-                    
-                    -- Regular whispers: use stored class color if available, default to gold
-                    -- Strip realm name from author (Name-Realm -> Name)
-                    local authorDisplayName = self:EscapeWhisperText(author:match("^([^%-]+)") or author)
-                    local classColorHex
-                    
-                    -- Use stored class token (converted from numeric ID)
-                    if classToken then
-                        local classColor = RAID_CLASS_COLORS[classToken]
-                        if classColor then
-                            classColorHex = string.format("%02x%02x%02x", classColor.r * 255, classColor.g * 255, classColor.b * 255)
-                        end
-                    end
-                    
-                    local nameColorHex = classColorHex or "ffd100"  -- Class color or gold
-                    -- Format: brackets in message color, name in class color
-                    coloredAuthor = string.format("%s[|r|cff%s%s|r%s]:", messageColor, nameColorHex, authorDisplayName, messageColor)
-                    if author:match("^[^|:%c]+$") then
-                        coloredAuthor = "|Hplayer:" .. author .. "|h" .. coloredAuthor .. "|h"
-                    end
-                end
-            end
-            
-            local formattedText = self:FormatWhisperBody(message)
-            local formattedMessage = timeString .. " " .. coloredAuthor .. " " .. messageColor .. formattedText .. "|r"
+        local formattedMessage, timestamp = self:FormatHistoryLine(
+            formatWindow, playerKey, entry, playerName, fullPlayerName)
+        if formattedMessage and timestamp then
             detailScroll:AddMessage(formattedMessage)
 
             -- Check for divider AFTER this message
@@ -596,7 +534,7 @@ function addon:ShowHistoryDetail(playerKey, displayName)
             local showDivider = false
             
             if nextEntry then
-                local nextTimestamp = self.GetHistoryTimestamp(nextEntry)
+                local nextTimestamp = self:GetHistoryTimestamp(nextEntry)
                 if GetDayKey(timestamp) ~= GetDayKey(nextTimestamp) then
                     showDivider = true
                 end

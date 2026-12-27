@@ -3,9 +3,20 @@ _G["WhisperManager"] = _G["WhisperManager"] or {}
 local addon = _G["WhisperManager"];
 
 function addon:CreateFloatingButton()
-    -- Don't create if it already exists
-    if addon.floatingButton and addon.floatingButton:IsShown() then
-        return
+    -- Reuse the existing launcher instead of creating a duplicate named frame.
+    if addon.floatingButton then
+        if not addon.floatingButton:IsShown() then
+            if self:CanChangeAddonFrame(addon.floatingButton) then
+                addon.floatingButton:Show()
+            else
+                self:QueueWindowAction("floating-button-show", function()
+                    if addon.floatingButton and not addon.floatingButton:IsShown() then
+                        addon.floatingButton:Show()
+                    end
+                end)
+            end
+        end
+        return addon.floatingButton
     end
     
     local btn = CreateFrame("Button", "WhisperManager_FloatingButton", addon:GetOverlayParent())
@@ -93,21 +104,28 @@ function addon:SaveFloatingButtonPosition()
     if not WhisperManager_Config then WhisperManager_Config = {} end
     
     local point, _, relativePoint, xOfs, yOfs = self.floatingButton:GetPoint(1)
+    if not point then return end
     WhisperManager_Config.buttonPos = {
         point = point,
-        relativePoint = relativePoint,
-        xOfs = xOfs,
-        yOfs = yOfs,
+        relativePoint = relativePoint or point,
+        xOfs = tonumber(xOfs) or 0,
+        yOfs = tonumber(yOfs) or 0,
     }
 end
 
 function addon:LoadFloatingButtonPosition()
     if not self.floatingButton then return end
     if not WhisperManager_Config or not WhisperManager_Config.buttonPos then return end
+    if not self:CanChangeAddonFrame(self.floatingButton) then
+        self:QueueWindowAction("floating-button-position", function() self:LoadFloatingButtonPosition() end)
+        return
+    end
     
     local pos = WhisperManager_Config.buttonPos
+    local parent = addon:GetOverlayParent() or self.floatingButton:GetParent()
     self.floatingButton:ClearAllPoints()
-    self.floatingButton:SetPoint(pos.point, addon:GetOverlayParent(), pos.relativePoint, pos.xOfs, pos.yOfs)
+    self.floatingButton:SetPoint(pos.point or "CENTER", parent, pos.relativePoint or pos.point or "CENTER",
+        tonumber(pos.xOfs) or 0, tonumber(pos.yOfs) or 0)
 end
 
 function addon:UpdateFloatingButtonUnreadStatus()

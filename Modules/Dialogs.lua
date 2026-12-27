@@ -13,12 +13,24 @@ local function FocusWindowInputIfChatMode(playerKey)
     end)
 end
 
+local function GetBNetAccountInfo(accountID)
+    if addon:IsSecretValue(accountID) or accountID == nil then return nil end
+    if not C_BattleNet or type(C_BattleNet.GetAccountInfoByID) ~= "function" then return nil end
+    local ok, accountInfo = pcall(C_BattleNet.GetAccountInfoByID, accountID)
+    if not ok then return nil end
+    return accountInfo
+end
+
 --- Open a context menu for a player
 function addon:OpenPlayerContextMenu(owner, playerName, displayName, isBNet, bnSenderID)
     if type(owner) == "string" or owner == nil then
         owner, playerName, displayName, isBNet, bnSenderID = nil, owner, playerName, displayName, isBNet
     end
 
+    if not isBNet and (addon:IsSecretValue(playerName) or type(playerName) ~= "string" or playerName == "") then
+        return
+    end
+    if isBNet and addon:IsSecretValue(bnSenderID) then return end
     if not playerName and not isBNet then return end
 
     local function menuGenerator(ownerFrame, rootDescription)
@@ -35,61 +47,65 @@ function addon:OpenPlayerContextMenu(owner, playerName, displayName, isBNet, bnS
                     FocusWindowInputIfChatMode(playerKey)
                 end
             end)
-            rootDescription:CreateButton(INVITE, function() C_PartyInfo.InviteUnit(playerName) end)
-            rootDescription:CreateButton("Export Chat", function() 
-                local playerKey = addon:NormalizePlayerKey(playerName)
-                addon:ShowChatExportDialog(playerKey, displayName or playerName)
+            rootDescription:CreateButton(INVITE, function()
+                if C_PartyInfo and C_PartyInfo.InviteUnit then C_PartyInfo.InviteUnit(playerName) end
             end)
-            local raidTargetButton = rootDescription:CreateButton(RAID_TARGET_ICON)
-            raidTargetButton:CreateButton(RAID_TARGET_NONE, function() SetRaidTarget(playerName, 0) end)
-            for i = 1, 8 do
-                raidTargetButton:CreateButton(_G["RAID_TARGET_" .. i], function() SetRaidTarget(playerName, i) end)
-            end
-            rootDescription:CreateButton(ADD_FRIEND, function() C_FriendList.AddFriend(playerName) end)
-            rootDescription:CreateButton(PLAYER_REPORT, function()
-                local guid = C_PlayerInfo.GUIDFromPlayerName(playerName)
-                if guid then C_ReportSystem.OpenReportPlayerDialog(guid, playerName) end
+            rootDescription:CreateButton("Export Chat", function()
+                local playerKey = addon:ResolvePlayerIdentifiers(playerName)
+                if playerKey then
+                    addon:ShowChatExportDialog(playerKey, displayName or playerName)
+                end
             end)
-        elseif isBNet and bnSenderID then
+            rootDescription:CreateButton(ADD_FRIEND, function()
+                if C_FriendList and C_FriendList.AddFriend then C_FriendList.AddFriend(playerName) end
+            end)
+        elseif isBNet and bnSenderID ~= nil then
             rootDescription:CreateButton(WHISPER, function()
                 local opened = addon:OpenBNetConversation(bnSenderID, displayName)
                 if opened then
-                    local accountInfo = C_BattleNet.GetAccountInfoByID(bnSenderID)
-                    if accountInfo and accountInfo.battleTag then
-                        FocusWindowInputIfChatMode("bnet_" .. accountInfo.battleTag)
+                    local accountInfo = GetBNetAccountInfo(bnSenderID)
+                    local battleTag = addon:GetReadableBNetField(accountInfo, "battleTag")
+                    if type(battleTag) == "string" and battleTag ~= "" then
+                        FocusWindowInputIfChatMode("bnet_" .. battleTag)
                     end
                 end
             end)
-            rootDescription:CreateButton("Export Chat", function() 
-                local accountInfo = C_BattleNet.GetAccountInfoByID(bnSenderID)
-                if accountInfo and accountInfo.battleTag then
-                    local playerKey = "bnet_" .. accountInfo.battleTag
+            rootDescription:CreateButton("Export Chat", function()
+                local accountInfo = GetBNetAccountInfo(bnSenderID)
+                local battleTag = addon:GetReadableBNetField(accountInfo, "battleTag")
+                if type(battleTag) == "string" and battleTag ~= "" then
+                    local playerKey = "bnet_" .. battleTag
                     addon:ShowChatExportDialog(playerKey, displayName)
                 else
                     addon:Print("|cffff0000Could not export chat: BattleTag not found.|r")
                 end
             end)
-            rootDescription:CreateButton(INVITE, function() BNInviteFriend(bnSenderID) end)
+            rootDescription:CreateButton(INVITE, function()
+                if BNInviteFriend then BNInviteFriend(bnSenderID) end
+            end)
         end
 
         rootDescription:CreateButton(CANCEL, function() end)
     end
 
-    local createOwner = owner or UIParent
-    local menu = nil
-    pcall(function() menu = MenuUtil.CreateContextMenu(createOwner, menuGenerator) end)
-    if menu and type(menu.Show) == "function" then
-        pcall(function() menu:Show() end)
-        return
-    end
-    local ok2, mouseFrame = pcall(function() return GetMouseFocus() end)
-    if ok2 and mouseFrame then
-        local altMenu = nil
-        pcall(function() altMenu = MenuUtil.CreateContextMenu(mouseFrame, menuGenerator) end)
-        if altMenu and type(altMenu.Show) == "function" then
-            pcall(function() altMenu:Show() end)
-            return
+    local function TryCreate(menuOwner)
+        local menu = nil
+        pcall(function() menu = MenuUtil.CreateContextMenu(menuOwner, menuGenerator) end)
+        if menu and type(menu.Show) == "function" then
+            pcall(function() menu:Show() end)
+            return true
         end
+        return false
+    end
+
+    local createOwner = owner or UIParent
+    if createOwner and TryCreate(createOwner) then return end
+    -- Modern clients expose hovered frames through GetMouseFoci; GetMouseFocus
+    -- was removed. Keep this only as a best-effort fallback.
+    if type(GetMouseFoci) == "function" then
+        local okFoci, foci = pcall(GetMouseFoci)
+        local mouseFrame = okFoci and type(foci) == "table" and foci[1] or nil
+        if mouseFrame and TryCreate(mouseFrame) then return end
     end
 end
 
@@ -191,9 +207,25 @@ local function FormatChatHistoryForExport(playerKey)
     table.insert(lines, "========================================")
     table.insert(lines, "")
     
-    local playerName, playerRealm = UnitName("player")
-    local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-    local fullPlayerName = playerName .. "-" .. realm
+    local playerName, fullPlayerName
+    if addon.GetFullPlayerName then
+        fullPlayerName = addon:GetFullPlayerName()
+        playerName = fullPlayerName and fullPlayerName:match("^([^%-]+)") or nil
+    else
+        local okName, name, realm = pcall(UnitName, "player")
+        if okName then playerName = name end
+        local realmName = realm
+        if not realmName and type(GetRealmName) == "function" then
+            local okRealm, value = pcall(GetRealmName)
+            if okRealm then realmName = value end
+        end
+        if playerName then
+            fullPlayerName = playerName
+            if type(realmName) == "string" and realmName ~= "" then
+                fullPlayerName = playerName .. "-" .. realmName:gsub("%s+", "")
+            end
+        end
+    end
     
     local function IsPlayerCharacter(authorName)
         if not authorName then return false end
@@ -203,7 +235,7 @@ local function FormatChatHistoryForExport(playerKey)
         
         if WhisperManager_CharacterDB[authorName] then return true end
         
-        if authorName == playerName or authorName == fullPlayerName then
+        if (playerName and authorName == playerName) or (fullPlayerName and authorName == fullPlayerName) then
             return true
         end
         

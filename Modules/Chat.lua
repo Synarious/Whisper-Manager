@@ -110,8 +110,10 @@ local function CreateButtons(win, baseLevel)
         if addon.settings and addon.settings.enableTRP3Button then
             local charRealm = win.playerTarget
             if charRealm and not charRealm:find("-") then
-                local _, realm = UnitName("player")
-                charRealm = charRealm .. "-" .. (realm or GetRealmName()):gsub("%s+", "")
+                local realm = addon:GetRealmNameSafe()
+                if realm ~= "" then
+                    charRealm = charRealm .. "-" .. realm
+                end
             end
             if charRealm then
                 local command = "/trp3 open " .. charRealm
@@ -215,9 +217,19 @@ local function CreateHistoryFrame(win)
 
                 if currentLimit < totalMessages and not win.__wm_loadingOlderHistory then
                     win.__wm_loadingOlderHistory = true
+                    local previousOffset = self.GetScrollOffset and self:GetScrollOffset() or 0
+                    local previousCount = self.GetNumMessages and self:GetNumMessages() or nil
                     win.__wm_historyRenderLimit = math.min(totalMessages, currentLimit + 50)
-                    addon:DisplayHistory(win, win.playerKey)
-                    self:ScrollToTop()
+                    addon:DisplayHistory(win, win.playerKey, true)
+                    local added = 0
+                    if previousCount and self.GetNumMessages then
+                        added = math.max(0, (self:GetNumMessages() or previousCount) - previousCount)
+                    end
+                    local targetOffset = previousOffset + added
+                    local maxRange = self.GetMaxScrollRange and self:GetMaxScrollRange() or targetOffset
+                    if self.SetScrollOffset then
+                        self:SetScrollOffset(math.min(targetOffset, maxRange))
+                    end
 
                     C_Timer.After(0, function()
                         win.__wm_loadingOlderHistory = nil
@@ -294,15 +306,24 @@ function addon:FocusWindow(window)
 end
 
 function addon:IsRestrictedChatModeInstance()
-    local inInstance, instanceType = IsInInstance()
-    if not inInstance then
-        return false
-    end
+    if type(IsInInstance) ~= "function" then return false end
+    local ok, inInstance, instanceType = pcall(IsInInstance)
+    if not ok then return true end
+    if self:IsSecretValue(inInstance) then return true end
+    if self:IsPlainFalse(inInstance) then return false end
+    if not self:IsPlainTrue(inInstance) then return true end
 
+    -- Delves and other scenarios use the "scenario" instance type. Treat them
+    -- like dungeons/raids/PvP: keep Whisper Manager windows closed and leave
+    -- whispers in Blizzard's default chat while inside.
+    if self:IsSecretValue(instanceType) or type(instanceType) ~= "string" then
+        return true
+    end
     return instanceType == "party"
         or instanceType == "raid"
         or instanceType == "arena"
         or instanceType == "pvp"
+        or instanceType == "scenario"
 end
 
 function addon:IsChatModeEnabled()
@@ -315,7 +336,8 @@ function addon:ApplyChatModeToWindows()
         if win and win.InputContainer then
             if not self:CanChangeAddonFrame(win.InputContainer) then
                 self:QueueWindowAction("chat-mode", function() self:ApplyChatModeToWindows() end)
-            elseif modeEnabled and win:IsShown() then
+            elseif (modeEnabled or win.__wm_recoveryInput == true) and win:IsShown()
+                and not self:GetWhisperRestrictionReason() then
                 win.InputContainer:Show()
                 win.InputContainer:ClearAllPoints()
                 win.InputContainer:SetPoint("TOPLEFT", win, "BOTTOMLEFT", 0, 1)
@@ -335,17 +357,36 @@ function addon:EnforceChatModeRestrictions(silent)
     self.__chatModeRestricted = isRestricted
 
     if isRestricted then
+        -- CancelRestrictedWhispers saves in-flight drafts. Also preserve any
+        -- composer drafts before restrictions close the conversation windows.
+        if self.SaveRecoveryDraft then
+            for _, win in pairs(self.windows) do
+                if win and win:IsShown() and win.Input and win.Input.GetText then
+                    local ok, text = pcall(win.Input.GetText, win.Input)
+                    if ok and not self:IsSecretValue(text) and type(text) == "string"
+                        and text:find("%S") then
+                        self:SaveRecoveryDraft(win, text)
+                    end
+                end
+            end
+        end
         self:CloseAllWindows()
     end
 
     -- Restrictions affect runtime availability, never the saved preference.
     if isRestricted ~= wasRestricted then
         self:ApplyChatModeToWindows()
-        if not silent and self:GetSetting("chatModeEnabled") == true then
-            if isRestricted then
-                self:Print("|cffff8800Chat Mode disabled while chat restrictions are active.|r")
+        if not silent then
+            if self:GetSetting("chatModeEnabled") == true then
+                if isRestricted then
+                    self:Print("|cffff8800Chat Mode disabled while chat restrictions are active.|r")
+                else
+                    self:Print("|cff00ff00Chat Mode re-enabled after chat restrictions ended.|r")
+                end
+            elseif isRestricted then
+                self:Print("|cffff8800Chat restrictions are active; Whisper Manager is using the default chat frame.|r")
             else
-                self:Print("|cff00ff00Chat Mode re-enabled after chat restrictions ended.|r")
+                self:Print("|cff00ff00Chat restrictions ended; Whisper Manager is available again.|r")
             end
         end
     end
@@ -375,7 +416,7 @@ function addon:ToggleChatMode()
 end
 
 function addon:OpenConversation(playerName, skipHistory)
-    if self.__closingWindow or self:IsSecretValue(playerName) or self:GetWhisperRestrictionReason() then return false end
+    if self:IsSecretValue(playerName) or self:GetWhisperRestrictionReason() then return false end
     
     self:DebugMessage("OpenConversation called for:", playerName)
     local playerKey, playerTarget, displayName = self:ResolvePlayerIdentifiers(playerName)
@@ -435,13 +476,22 @@ function addon:OpenBNetConversation(bnSenderID, displayName, skipHistory)
     if self:IsSecretValue(bnSenderID) or self:GetWhisperRestrictionReason() then return false end
     self:DebugMessage("OpenBNetConversation called for BNet ID:", bnSenderID)
     
-    local accountInfo = C_BattleNet.GetAccountInfoByID(bnSenderID)
-    if not accountInfo or self:IsSecretValue(accountInfo.battleTag) or not accountInfo.battleTag then
+    local accountInfo
+    if C_BattleNet and C_BattleNet.GetAccountInfoByID then
+        local ok, info = pcall(C_BattleNet.GetAccountInfoByID, bnSenderID)
+        if ok then accountInfo = info end
+    end
+    if not accountInfo or self:IsSecretValue(accountInfo) then
+        self:DebugMessage("|cffff0000ERROR: Could not get BattleTag for BNet ID:|r", bnSenderID)
+        return false
+    end
+    local battleTag = self:GetReadableBNetField(accountInfo, "battleTag")
+    if type(battleTag) ~= "string" or battleTag == "" then
         self:DebugMessage("|cffff0000ERROR: Could not get BattleTag for BNet ID:|r", bnSenderID)
         return false
     end
     
-    local playerKey = "bnet_" .. accountInfo.battleTag
+    local playerKey = "bnet_" .. battleTag
     displayName = self:GetReadableBNetName(accountInfo, displayName)
     local win = self.windows[playerKey]
     self:CancelWindowAction("visibility:" .. playerKey)
@@ -481,10 +531,9 @@ function addon:OpenBNetConversation(bnSenderID, displayName, skipHistory)
     if not skipHistory and not isNewWindow then self:DisplayHistory(win, playerKey) end
     if win.title then
         local titleName = self:EscapeWhisperText(displayName)
-        local accountName = accountInfo.accountName
+        local accountName = self:GetReadableBNetField(accountInfo, "accountName")
         -- WoW renders a complete account-name token directly in a FontString.
-        if not self:IsSecretValue(accountName) and type(accountName) == "string"
-            and accountName:match("^|K[^|%c]+|k$") then
+        if type(accountName) == "string" and accountName:match("^|K[^|%c]+|k$") then
             titleName = accountName
         end
         win.title:SetText("BNet: " .. titleName)
@@ -504,9 +553,13 @@ function addon:ShowWindow(playerKey, displayName)
             local numBNetTotal = BNGetNumFriends()
             for i = 1, numBNetTotal do
                 local accountInfo = C_BattleNet.GetFriendAccountInfo(i)
-                if accountInfo and not self:IsSecretValue(accountInfo.battleTag)
-                    and not self:IsSecretValue(accountInfo.bnetAccountID) and accountInfo.battleTag == battleTag then
-                    return self:OpenBNetConversation(accountInfo.bnetAccountID, displayName)
+                if accountInfo and not self:IsSecretValue(accountInfo) then
+                    local infoTag = self:GetReadableBNetField(accountInfo, "battleTag")
+                    local infoID = self:GetReadableBNetField(accountInfo, "bnetAccountID")
+                    if type(infoTag) == "string" and infoTag == battleTag
+                        and not self:IsSecretValue(infoID) and infoID ~= nil then
+                        return self:OpenBNetConversation(infoID, displayName)
+                    end
                 end
             end
         end
@@ -519,7 +572,9 @@ end
 function addon:CreateWindow(playerKey, playerTarget, displayName, isBNet)
     if self.windows[playerKey] then return self.windows[playerKey] end
 
-    local frameName = "WhisperManager_Window_" .. playerKey:gsub("[^%w]", "")
+    -- Monotonic IDs avoid global frame-name collisions for non-ASCII names.
+    addon.windowFrameSerial = (addon.windowFrameSerial or 0) + 1
+    local frameName = "WhisperManager_Window_" .. tostring(addon.windowFrameSerial)
     local win = CreateFrame("Frame", frameName, addon:GetOverlayParent(), "BackdropTemplate")
     
     local defaultWidth = addon:GetSetting("defaultWindowWidth") or 340
@@ -548,7 +603,6 @@ function addon:CreateWindow(playerKey, playerTarget, displayName, isBNet)
     win:SetScript("OnDragStop", function(self)
         self:StopMovingOrSizing()
         addon:SaveWindowPosition(self, false)
-        UpdateWindowFrameLevels(self, addon.nextFrameLevel)
     end)
     
     win:SetScript("OnMouseDown", function(self, button)
@@ -583,7 +637,8 @@ function addon:CreateWindow(playerKey, playerTarget, displayName, isBNet)
         addon:FocusWindow(self)
         if self.playerKey then addon:MarkChatAsRead(self.playerKey) end
         if self.InputContainer then
-            if addon:IsChatModeEnabled() then
+            if (addon:IsChatModeEnabled() or self.__wm_recoveryInput == true)
+                and not addon:GetWhisperRestrictionReason() then
                 self.InputContainer:Show()
                 self.InputContainer:ClearAllPoints()
                 self.InputContainer:SetPoint("TOPLEFT", self, "BOTTOMLEFT", 0, 1)
@@ -595,15 +650,9 @@ function addon:CreateWindow(playerKey, playerTarget, displayName, isBNet)
                 self.InputContainer:Hide()
             end
         end
-        UpdateWindowFrameLevels(self, addon.nextFrameLevel)
     end)
     
     win:SetScript("OnSizeChanged", function(self) UpdateWindowFrameLevels(self, addon.nextFrameLevel) end)
-    local origSetSize = win.SetSize
-    win.SetSize = function(self, ...)
-        origSetSize(self, ...)
-        UpdateWindowFrameLevels(self, addon.nextFrameLevel)
-    end
     
     win:SetScript("OnEnter", function(self)
         if self.playerKey then addon:MarkChatAsRead(self.playerKey) end
@@ -699,19 +748,19 @@ function addon:CreateWindow(playerKey, playerTarget, displayName, isBNet)
     inputCount:SetPoint("TOPRIGHT", win.InputContainer, "TOPRIGHT", -6, countYOffset)
     inputCount:SetTextColor(0.6, 0.6, 0.6)
     inputCount:SetText("0/" .. addon.CHAT_MAX_LETTERS)
+    win.inputCount = inputCount
 
-    win.Input:SetScript("OnEnterPressed", function(self)
-        if addon:SendComposedWhisper(win, self:GetText()) then
-            -- Delivery recovery retains its own copy of the submitted draft.
-            self:ClearFocus()
-            addon:SetEditBoxFocus(nil)
+    local function RefreshInputCounter(editBox)
+        if win.whisperSendPending then
+            local progress = win.__wm_sendProgress
+            inputCount:SetText(progress and ("Sending... " .. progress) or "Sending...")
+            inputCount:SetTextColor(1.0, 0.82, 0)
+            return
         end
-    end)
-    win.Input:SetScript("OnTextChanged", function(self)
-        local len = self:GetNumLetters()
+        local len = editBox:GetNumLetters() or 0
         local suffix = ""
         if not win.isBNet and len > 0 then
-            local chunks = addon:SplitWhisperMessage(self:GetText())
+            local chunks = addon:SplitWhisperMessage(editBox:GetText())
             suffix = chunks and (#chunks > 1 and (" / " .. #chunks .. " parts") or "") or " / link too long"
         end
         inputCount:SetText(len .. "/" .. addon.CHAT_MAX_LETTERS .. suffix)
@@ -722,6 +771,18 @@ function addon:CreateWindow(playerKey, playerTarget, displayName, isBNet)
         else
             inputCount:SetTextColor(0.6, 0.6, 0.6)
         end
+    end
+    win.UpdateInputCounter = function() RefreshInputCounter(win.Input) end
+
+    win.Input:SetScript("OnEnterPressed", function(self)
+        if addon:SendComposedWhisper(win, self:GetText()) then
+            -- Delivery recovery retains its own copy of the submitted draft.
+            self:ClearFocus()
+            addon:SetEditBoxFocus(nil)
+        end
+    end)
+    win.Input:SetScript("OnTextChanged", function(self)
+        RefreshInputCounter(self)
         UpdateInputHeight(self)
     end)
 
@@ -740,12 +801,6 @@ function addon:CreateWindow(playerKey, playerTarget, displayName, isBNet)
     if _G.Misspelled and _G.Misspelled.WireUpEditBox then
         _G.Misspelled:WireUpEditBox(win.Input)
     end
-    
-    -- Hook up button visibility updates on show
-    local function UpdateLevelsOnShow() UpdateWindowFrameLevels(win, addon.nextFrameLevel) end
-    if win.closeBtn then win.closeBtn:SetScript("OnShow", UpdateLevelsOnShow) end
-    if win.copyBtn then win.copyBtn:SetScript("OnShow", UpdateLevelsOnShow) end
-    if win.resizeBtn then win.resizeBtn:SetScript("OnShow", UpdateLevelsOnShow) end
 
     win.InputContainer:Hide()
     addon:LoadWindowPosition(win)
@@ -882,8 +937,8 @@ function addon:FormatEmotesAndSpeech(message)
     local oocHex = "|cff888888"
     message = message:gsub("(%*[^%*|]+%*)", function(emote) return emoteHex .. emote .. "|r" end)
     message = message:gsub('("[^"|]+")' , function(speech) return sayHex .. speech .. "|r" end)
-    message = message:gsub("(%(%(.-%)%))", function(ooc) return oocHex .. ooc .. "|r" end)
-    message = message:gsub("(%(.-%))", function(ooc) return oocHex .. ooc .. "|r" end)
+    -- Balanced matching handles both (OOC) and ((OOC)) with a single color wrap.
+    message = message:gsub("(%b())", function(ooc) return oocHex .. ooc .. "|r" end)
     return message
 end
 
@@ -908,26 +963,68 @@ end
 
 local function RecordWhisper(playerKey, displayName, author, message, classToken, lineID)
     local entry, rebuild = addon:AddMessageToHistory(playerKey, displayName, author, message, classToken)
-    if entry and type(lineID) == "number"
+    if entry and not addon:IsSecretValue(lineID) and type(lineID) == "number"
         and (message:find("|Hcensoredmessage:", 1, true) or message:find("|Hchatfilter:censoredmessage:", 1, true)) then
         censoredLineIDs[entry] = lineID
     end
     return entry, rebuild
 end
 
+local function CurrentTimeSeconds()
+    if type(GetTime) == "function" then
+        local ok, value = pcall(GetTime)
+        if ok and type(value) == "number" then return value end
+    end
+    if type(time) == "function" then
+        local ok, value = pcall(time)
+        if ok and type(value) == "number" then return value end
+    end
+    return 0
+end
+
+function addon:HandleSecretIncomingWhisper()
+    local now = CurrentTimeSeconds()
+    local last = self.__wmSecretWhisperSoundAt
+    if last == nil or (now > 0 and (now - last >= 3 or now < last)) then
+        self.__wmSecretWhisperSoundAt = now
+        if self.PlayNotificationSound then pcall(self.PlayNotificationSound, self) end
+        if self.GetSetting and self:GetSetting("enableTaskbarAlert") and self.TriggerTaskbarAlert then
+            pcall(self.TriggerTaskbarAlert, self)
+        end
+    end
+    if not self.__wmSecretWhisperNoticeShown then
+        self.__wmSecretWhisperNoticeShown = true
+        self:Print("|cffff8800An incoming whisper is protected by chat restrictions and cannot be displayed by Whisper Manager. Use the default chat frame to view it.|r")
+    end
+end
+
+local function EscapeLuaPattern(text)
+    return (text:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"))
+end
+
+local function BuildTemplatePattern(template)
+    if type(template) ~= "string" or template == "" then return nil end
+    local result, pos = {}, 1
+    while true do
+        local firstPos, lastPos = template:find("%%[sd]", pos)
+        if not firstPos then
+            result[#result + 1] = EscapeLuaPattern(template:sub(pos))
+            break
+        end
+        result[#result + 1] = EscapeLuaPattern(template:sub(pos, firstPos - 1))
+        result[#result + 1] = "(.+)"
+        pos = lastPos + 1
+    end
+    return "^" .. table.concat(result) .. "$"
+end
+
 function addon:RegisterChatEvents()
-    -- Register chat message filters to suppress whispers handled by our windows
     -- Filtering of default chat is disabled per user request; do not register filters.
-    -- ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_WHISPER", ChatMessageEventFilter)
-    -- ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_WHISPER_INFORM", ChatMessageEventFilter)
-    -- ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_BN_WHISPER", ChatMessageEventFilter)
-    -- ChatFrameUtil.AddMessageEventFilter("CHAT_MSG_BN_WHISPER_INFORM", ChatMessageEventFilter)
-    
     local eventFrame = CreateFrame("Frame")
 
     -- 12.x: in protected content (dungeons, encounters, PvP matches) Blizzard can
     -- deliver chat payloads as secret values. Addons cannot read, compare, or
-    -- store those, so skip any event whose payload we cannot access.
+    -- store those, so notify safely without touching the protected payload.
     local function IsSecretValue(value)
         return addon:IsSecretValue(value)
     end
@@ -936,42 +1033,23 @@ function addon:RegisterChatEvents()
     eventFrame:RegisterEvent("CHAT_MSG_WHISPER_INFORM")
     eventFrame:RegisterEvent("CHAT_MSG_BN_WHISPER")
     eventFrame:RegisterEvent("CHAT_MSG_BN_WHISPER_INFORM")
-    eventFrame:RegisterEvent("PLAYER_STARTED_MOVING")
-    eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
-    eventFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
     eventFrame:RegisterEvent("CHAT_MSG_SYSTEM")
 
     eventFrame:SetScript("OnEvent", function(self, event, ...)
-        if event == "PLAYER_STARTED_MOVING" then
-            -- Player moved = window is focused, stop taskbar alert
-            if addon.isFlashing then
-                addon:StopTaskbarAlert()
-            end
-        elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
-            addon:EnforceChatModeRestrictions(false)
-        elseif event == "CHAT_MSG_WHISPER" then
+        if event == "CHAT_MSG_WHISPER" then
             local message, author, _, _, _, _, _, _, _, _, lineID, guid = ...
-            if IsSecretValue(message) or IsSecretValue(author) or not message then
+            if IsSecretValue(message) or IsSecretValue(author) then
+                addon:HandleSecretIncomingWhisper()
                 return
             end
+            if not message or not author then return end
             local playerKey, _, displayName = addon:ResolvePlayerIdentifiers(author)
             if not playerKey then return end
 
-            -- Try to extract class from GUID if available
-            local classToken = nil
-            if not IsSecretValue(guid) and guid then
-                local _, class = GetPlayerInfoByGUID(guid)
-                if class then
-                    classToken = class
-                end
-            end
-
+            local classToken = addon:GetPlayerClassFromGUID(guid)
             local entry, rebuild = RecordWhisper(playerKey, displayName or author, author, message, classToken, lineID)
             
-            -- Play notification sound if enabled
             addon:PlayNotificationSound()
-            
-            -- Trigger Windows taskbar alert if enabled
             if addon:GetSetting("enableTaskbarAlert") then
                 addon:TriggerTaskbarAlert()
             end
@@ -984,29 +1062,20 @@ function addon:RegisterChatEvents()
             addon:AddMessageToWindow(playerKey, entry, rebuild)
         elseif event == "CHAT_MSG_WHISPER_INFORM" then
             local message, target, _, _, _, _, _, _, _, _, lineID, guid = ...
-            if IsSecretValue(message) or IsSecretValue(target) or not message then
+            if IsSecretValue(message) or IsSecretValue(target) then
+                if addon.FailPendingWhisperForSecretInform then addon:FailPendingWhisperForSecretInform() end
                 return
             end
+            if not message or not target then return end
             local playerKey, resolvedTarget, displayName = addon:ResolvePlayerIdentifiers(target)
             if not playerKey then return end
             addon:ConfirmQueuedWhisper(playerKey, message)
 
-            -- Try to extract class from GUID if available
-            local classToken = nil
-            if not IsSecretValue(guid) and guid then
-                local _, class = GetPlayerInfoByGUID(guid)
-                if class then
-                    classToken = class
-                end
-            end
-
-            -- Use actual player character name with realm instead of "Me"
-            local playerName, playerRealm = UnitName("player")
-            local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-            local fullPlayerName = playerName .. "-" .. realm
+            local classToken = addon:GetPlayerClassFromGUID(guid)
+            local fullPlayerName = addon:GetFullPlayerName() or "Me"
             local _, playerClass = UnitClass("player")
+            if IsSecretValue(playerClass) or type(playerClass) ~= "string" then playerClass = nil end
             
-            -- Track this character as belonging to the player's account
             if not WhisperManager_CharacterDB then WhisperManager_CharacterDB = {} end
             WhisperManager_CharacterDB[fullPlayerName] = true
             
@@ -1020,28 +1089,28 @@ function addon:RegisterChatEvents()
             addon:AddMessageToWindow(playerKey, entry, rebuild)
         elseif event == "CHAT_MSG_BN_WHISPER" then
             local message, author, _, _, _, _, _, _, _, _, lineID, _, bnSenderID = ...
-            if IsSecretValue(message) or IsSecretValue(author) or IsSecretValue(bnSenderID) or not message then
+            if IsSecretValue(message) or IsSecretValue(author) or IsSecretValue(bnSenderID) then
+                addon:HandleSecretIncomingWhisper()
                 return
             end
+            if not message or not author or bnSenderID == nil then return end
             
-            -- Get BattleTag for permanent identification
-            local accountInfo = C_BattleNet.GetAccountInfoByID(bnSenderID)
-            if not accountInfo or IsSecretValue(accountInfo.battleTag) or not accountInfo.battleTag then
+            local okInfo, accountInfo = pcall(C_BattleNet.GetAccountInfoByID, bnSenderID)
+            if not okInfo or not accountInfo or IsSecretValue(accountInfo) then
+                addon:HandleSecretIncomingWhisper()
+                return
+            end
+            local battleTag = addon:GetReadableBNetField(accountInfo, "battleTag")
+            if type(battleTag) ~= "string" or battleTag == "" then
                 addon:DebugMessage("|cffff0000ERROR: Could not get BattleTag for incoming BNet whisper|r")
                 return
             end
             
-            local playerKey = "bnet_" .. accountInfo.battleTag
+            local playerKey = "bnet_" .. battleTag
             local displayName = addon:GetReadableBNetName(accountInfo, author)
-            
-            -- Use displayName for history so it's consistent, not the session-based author
-            -- BNet whispers don't have class info
             local entry, rebuild = RecordWhisper(playerKey, displayName, displayName, message, nil, lineID)
             
-            -- Play notification sound if enabled
             addon:PlayNotificationSound()
-            
-            -- Trigger Windows taskbar alert if enabled
             if addon:GetSetting("enableTaskbarAlert") then
                 addon:TriggerTaskbarAlert()
             end
@@ -1054,28 +1123,30 @@ function addon:RegisterChatEvents()
             addon:AddMessageToWindow(playerKey, entry, rebuild)
         elseif event == "CHAT_MSG_BN_WHISPER_INFORM" then
             local message, _, _, _, _, _, _, _, _, _, lineID, _, bnSenderID = ...
-            if IsSecretValue(message) or IsSecretValue(bnSenderID) or not message then
+            if IsSecretValue(message) or IsSecretValue(bnSenderID) then
+                if addon.FailPendingWhisperForSecretInform then addon:FailPendingWhisperForSecretInform() end
                 return
             end
+            if not message or bnSenderID == nil then return end
             
-            -- Get BattleTag for permanent identification
-            local accountInfo = C_BattleNet.GetAccountInfoByID(bnSenderID)
-            if not accountInfo or IsSecretValue(accountInfo.battleTag) or not accountInfo.battleTag then
+            local okInfo, accountInfo = pcall(C_BattleNet.GetAccountInfoByID, bnSenderID)
+            if not okInfo or not accountInfo or IsSecretValue(accountInfo) then
+                if addon.FailPendingWhisperForSecretInform then addon:FailPendingWhisperForSecretInform() end
+                return
+            end
+            local battleTag = addon:GetReadableBNetField(accountInfo, "battleTag")
+            if type(battleTag) ~= "string" or battleTag == "" then
                 addon:DebugMessage("|cffff0000ERROR: Could not get BattleTag for outgoing BNet whisper|r")
                 return
             end
             
-            local playerKey = "bnet_" .. accountInfo.battleTag
+            local playerKey = "bnet_" .. battleTag
             addon:ConfirmQueuedWhisper(playerKey, message)
             local displayName = addon:GetReadableBNetName(accountInfo)
-            
-            -- Use actual player character name with realm instead of "Me"
-            local playerName, playerRealm = UnitName("player")
-            local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-            local fullPlayerName = playerName .. "-" .. realm
+            local fullPlayerName = addon:GetFullPlayerName() or "Me"
             local _, playerClass = UnitClass("player")
+            if IsSecretValue(playerClass) or type(playerClass) ~= "string" then playerClass = nil end
             
-            -- Track this character as belonging to the player's account
             if not WhisperManager_CharacterDB then WhisperManager_CharacterDB = {} end
             WhisperManager_CharacterDB[fullPlayerName] = true
             
@@ -1088,15 +1159,58 @@ function addon:RegisterChatEvents()
             addon:AddMessageToWindow(playerKey, entry, rebuild)
         elseif event == "CHAT_MSG_SYSTEM" then
             local message = ...
-            -- System messages in protected content can be secret values; addons
-            -- cannot read them, so skip the whisper-failure detection there.
-            if IsSecretValue(message) or not message then
+            if IsSecretValue(message) or type(message) ~= "string" or message == "" then
                 return
             end
-            local errorTarget = message:match("No player named '(.+)' is currently playing%.")
-                or message:match("^(.+) is not online%.")
-                or message:match("^(.+) is ignoring you%.")
-            if errorTarget then addon:FailQueuedWhisper(errorTarget) end
+            local plain = message:gsub("|c%x%x%x%x%x%x%x%x", "")
+                :gsub("|cn[^:|]+:", "")
+                :gsub("|r", "")
+            local handled = false
+            local failureStringNames = {
+                "ERR_CHAT_PLAYER_NOT_FOUND_S",
+                "ERR_FRIEND_OFFLINE_S",
+                "ERR_IGNORING_YOU_S",
+                -- Battle.net-specific failure strings (localized by the client).
+                "ERR_BN_TARGET_OFFLINE",
+                "ERR_BNET_IS_NOT_YOUR_FRIEND",
+                "BN_UNABLE_TO_RESOLVE_NAME",
+            }
+            for _, globalName in ipairs(failureStringNames) do
+                local template = _G[globalName]
+                local pattern = BuildTemplatePattern(template)
+                if pattern then
+                    local errorTarget = plain:match(pattern)
+                    if errorTarget then
+                        local trimmed = addon:TrimWhitespace(errorTarget)
+                        if trimmed and trimmed ~= "" then
+                            addon:FailQueuedWhisper(trimmed)
+                            handled = true
+                            break
+                        end
+                    end
+                end
+            end
+            if not handled then
+                local errorTarget = plain:match("No player named '(.+)' is currently playing%.")
+                    or plain:match("^(.+) is not online%.$")
+                    or plain:match("^(.+) is offline%.$")
+                    or plain:match("^(.+) is ignoring you%.$")
+                if errorTarget then
+                    addon:FailQueuedWhisper(errorTarget)
+                    handled = true
+                end
+            end
+            if not handled then
+                local throttlePattern = BuildTemplatePattern(_G.ERR_CHAT_THROTTLED)
+                local throttled = throttlePattern and plain:match(throttlePattern)
+                    or plain:find("sending messages too quickly", 1, true)
+                    or plain:find("sending messages too fast", 1, true)
+                if throttled then
+                    if addon.FailCurrentQueuedWhisper then
+                        addon:FailCurrentQueuedWhisper("You are sending messages too quickly.")
+                    end
+                end
+            end
         end
     end)
 end
@@ -1162,6 +1276,8 @@ local dataLinkTypes = {
     illusion = true, instancelock = true, item = true, journal = true, keystone = true,
     mount = true, quest = true, spell = true, talent = true, transmogappearance = true,
     transmogillusion = true, transmogset = true, worldmap = true, worldquest = true,
+    talentbuild = true, outfit = true, trade = true, dungeonScore = true,
+    clubFinder = true, clubTicket = true, perksActivity = true,
 }
 
 local function CensoredLineID(link)
@@ -1170,7 +1286,25 @@ local function CensoredLineID(link)
 end
 
 local function IsDataLink(kind, payload)
-    return dataLinkTypes[kind] and (payload:match("^%d+$") or payload:match("^%d+:[%w_:.%-]*$"))
+    if not dataLinkTypes[kind] or type(payload) ~= "string" or payload == "" then
+        return false
+    end
+    if kind == "trade" then
+        -- Trade links start with a player GUID (e.g. Player-1234-0ABCDEF0)
+        -- followed by optional colon-separated parameters.
+        return payload:match("^[%w_%-]+:[%w_.%-:]*$") ~= nil
+            or payload:match("^[%w_%-]+$") ~= nil
+    end
+    if payload:match("^%d+$") or payload:match("^%d+:[%w_:.%-]*$") then
+        return true
+    end
+    -- Newer link kinds carry opaque alphanumeric/colon payloads instead of a
+    -- single numeric ID.
+    if kind == "talentbuild" or kind == "outfit" or kind == "dungeonScore"
+        or kind == "clubFinder" or kind == "clubTicket" or kind == "perksActivity" then
+        return payload:match("^[%w_%-]+[%w_.%-:]*$") ~= nil
+    end
+    return false
 end
 
 local function IsSupportedLink(kind, payload)
@@ -1196,7 +1330,7 @@ local function ReadWhisperToken(text, position)
     -- Preserve presentation-only color markup so Blizzard notices (like the
     -- censored whisper warning) keep their formatting instead of showing raw codes.
     local colorEnd = text:match("^|c%x%x%x%x%x%x%x%x()", position)
-        or text:match("^|cnIQ%d+:()", position)
+        or text:match("^|cn[%w_]+:()", position)
         or text:match("^|r()", position)
     if colorEnd then return colorEnd end
 
@@ -1235,16 +1369,26 @@ function addon:FormatWhisperBody(message)
 end
 
 function addon:HandleCensoredWhisperLink(playerKey, link)
+    if self:IsSecretValue(playerKey) or self:IsSecretValue(link) or type(link) ~= "string" then
+        return false
+    end
     local lineID = CensoredLineID(link)
     if not lineID then return false end
     local history = WhisperManager_HistoryDB and WhisperManager_HistoryDB[playerKey]
     for i = history and #history or 0, 1, -1 do
         local entry = history[i]
         local text = censoredLineIDs[entry] == lineID and (entry.m or entry.message)
-        if text and text:find("|H" .. link .. "|h", 1, true) then
-            C_ChatInfo.UncensorChatLine(lineID)
-            local revealed = C_ChatInfo.GetChatLineText(lineID)
-            if not self:IsSecretValue(revealed) and revealed and revealed ~= "" then
+        if type(text) == "string" and not self:IsSecretValue(text)
+            and text:find("|H" .. link .. "|h", 1, true) then
+            if C_ChatInfo and C_ChatInfo.UncensorChatLine then
+                pcall(C_ChatInfo.UncensorChatLine, lineID)
+            end
+            local revealed
+            if C_ChatInfo and C_ChatInfo.GetChatLineText then
+                local ok, value = pcall(C_ChatInfo.GetChatLineText, lineID)
+                if ok then revealed = value end
+            end
+            if not self:IsSecretValue(revealed) and type(revealed) == "string" and revealed ~= "" then
                 entry.m = revealed
                 censoredLineIDs[entry] = nil
                 return true, true
@@ -1275,10 +1419,10 @@ end
 -- @param button string Mouse button used (optional)
 -- @return boolean True if handled, false otherwise
 function addon:HandleURLClick(link, text, button)
-    addon:Print("HandleURLClick called with link: " .. tostring(link))
+    addon:DebugMessage("HandleURLClick called with link:", tostring(link))
     
     local url = ExtractURL(link)
-    addon:Print("Extracted URL: " .. tostring(url))
+    addon:DebugMessage("Extracted URL:", tostring(url))
     
     if url then
         self:ShowURLCopyDialog(url)

@@ -27,6 +27,7 @@ WhisperManager={
     MAX_HISTORY_LINES=2500, RECENT_CHAT_EXPIRY=72*3600, windows={},
     CLASS_TOKEN_TO_ID={MAGE=8},
     RETENTION_OPTIONS={{value='mode1',keepCount=10,keepMonths=3,deleteMonths=3}},
+    GetFullPlayerName=function() return 'Me-Realm' end,
     IsSafeToOperate=function() return true end,
     UpdateFloatingButtonUnreadStatus=function() end,
     CloseWindow=function() end,

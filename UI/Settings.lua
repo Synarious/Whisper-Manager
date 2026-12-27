@@ -57,6 +57,19 @@ local DEFAULT_SETTINGS = {
 
 addon:WriteThemeColors(DEFAULT_SETTINGS, "guildhelper")
 
+local function CopyValue(value)
+    if type(value) ~= "table" then return value end
+    local copy = {}
+    for key, entry in pairs(value) do
+        copy[key] = CopyValue(entry)
+    end
+    return copy
+end
+
+local function GetDefaultSetting(key)
+    return CopyValue(DEFAULT_SETTINGS[key])
+end
+
 -- Available fonts
 local FONT_OPTIONS = {
     {name = "Arial (Default)", path = "Fonts\\ARIALN.TTF"},
@@ -140,11 +153,14 @@ function addon:LoadSettings()
         if not personalized then self:WriteThemeColors(saved, "guildhelper") end
     end
 
-    -- Set defaults for any missing values - DIRECTLY on the global table
+    -- Set defaults for any missing values - DIRECTLY on the global table.
+    -- Copy table defaults so editing one character's colors never mutates the
+    -- shared default palette for other characters.
     for key, value in pairs(DEFAULT_SETTINGS) do
         if WhisperManager_Config.settings[key] == nil then
-            WhisperManager_Config.settings[key] = value
-            self:DebugMessage("[LoadSettings] Applied default for '" .. key .. "' = " .. tostring(value))
+            local copied = CopyValue(value)
+            WhisperManager_Config.settings[key] = copied
+            self:DebugMessage("[LoadSettings] Applied default for '" .. key .. "' = " .. tostring(copied))
         end
     end
     -- Ensure new button settings always exist
@@ -183,7 +199,7 @@ function addon:GetSetting(key)
     local value = self.settings and self.settings[key]
     if value == nil then
         self:DebugMessage("Warning: No setting found for '", key, "'. Using default.")
-        return DEFAULT_SETTINGS[key]
+        return GetDefaultSetting(key)
     end
     return value
 end
@@ -304,60 +320,6 @@ function addon:PreviewNotificationSound()
 end
 
 -- Settings Frame Creation
-local function CreateColorPicker(parent, label, settingKey, x, y)
-    local labelText = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    labelText:SetPoint("TOPLEFT", x, y)
-    labelText:SetText(label)
-    
-    local colorSwatch = CreateFrame("Button", nil, parent, "BackdropTemplate")
-    colorSwatch:SetSize(30, 20)
-    colorSwatch:SetPoint("LEFT", labelText, "RIGHT", 10, 0)
-    colorSwatch:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8X8",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        tile = false, tileSize = 0, edgeSize = 12,
-        insets = { left = 2, right = 2, top = 2, bottom = 2 }
-    })
-    
-    local color = addon:GetSetting(settingKey) or DEFAULT_SETTINGS[settingKey]
-    colorSwatch:SetBackdropColor(color.r, color.g, color.b, 1)
-    colorSwatch:SetBackdropBorderColor(0.5, 0.5, 0.5, 1)
-    
-    colorSwatch:SetScript("OnClick", function(self)
-        local color = addon:GetSetting(settingKey) or DEFAULT_SETTINGS[settingKey]
-        local current = { r = color.r, g = color.g, b = color.b }
-
-        ColorPickerFrame:SetupColorPickerAndShow({
-            r = current.r,
-            g = current.g,
-            b = current.b,
-            opacity = 1,
-            hasOpacity = false,
-            swatchFunc = function()
-                local r, g, b = ColorPickerFrame:GetColorRGB()
-                addon:SetSetting(settingKey, { r = r, g = g, b = b })
-                self:SetBackdropColor(r, g, b, 1)
-            end,
-            cancelFunc = function(previousValues)
-                if previousValues then
-                    addon:SetSetting(settingKey, { r = previousValues.r, g = previousValues.g, b = previousValues.b })
-                    self:SetBackdropColor(previousValues.r, previousValues.g, previousValues.b, 1)
-                end
-            end,
-        })
-    end)
-    
-    colorSwatch:SetScript("OnEnter", function(self)
-        addon:ShowAddonTooltip(self, "ANCHOR_RIGHT", {{"Click to change color", 1, 1, 1}})
-    end)
-    
-    colorSwatch:SetScript("OnLeave", function(self)
-        addon:HideAddonTooltip()
-    end)
-    
-    return colorSwatch
-end
-
 -- Helper function to create color picker with opacity
 local function CreateColorAlphaPicker(parent, label, colorKey, alphaKey, x, y, applyCallback)
     -- Label
@@ -377,14 +339,19 @@ local function CreateColorAlphaPicker(parent, label, colorKey, alphaKey, x, y, a
         insets = { left = 1, right = 1, top = 1, bottom = 1 }
     })
     
-    local color = addon:GetSetting(colorKey) or {r = 0, g = 0, b = 0}
-    local alpha = addon:GetSetting(alphaKey) or 0.9
+    local function ReadColor()
+        local color = addon:GetSetting(colorKey)
+        if type(color) ~= "table" then color = {r = 0, g = 0, b = 0} end
+        return {r = tonumber(color.r) or 0, g = tonumber(color.g) or 0, b = tonumber(color.b) or 0}
+    end
+    local color = ReadColor()
+    local alpha = tonumber(addon:GetSetting(alphaKey)) or 0.9
     colorSwatch:SetBackdropColor(color.r, color.g, color.b, alpha)
     colorSwatch:SetBackdropBorderColor(0.5, 0.5, 0.5, 1)
     
     colorSwatch:SetScript("OnClick", function(self)
-        local currentColor = addon:GetSetting(colorKey) or {r = 0, g = 0, b = 0}
-        local currentAlpha = addon:GetSetting(alphaKey) or 0.9
+        local currentColor = ReadColor()
+        local currentAlpha = tonumber(addon:GetSetting(alphaKey)) or 0.9
         
         local currentTheme = addon:GetSetting("theme")
         ColorPickerFrame:SetupColorPickerAndShow({
@@ -463,6 +430,10 @@ end
 
 function addon:CreateSpawnPreviewWindow()
     if self.spawnPreviewWindow then
+        if not self:CanChangeAddonFrame(self.spawnPreviewWindow) then
+            self:QueueWindowAction("spawn-preview", function() self:CreateSpawnPreviewWindow() end)
+            return self.spawnPreviewWindow
+        end
         local x = self:GetSetting("spawnAnchorX") or 0
         local y = self:GetSetting("spawnAnchorY") or 200
         local w = self:GetSetting("defaultWindowWidth") or 340
@@ -555,29 +526,129 @@ function addon:SaveSpawnSettingsFromPreview()
 
     local width, height = preview:GetSize()
     local x, y = GetCenterOffsets(preview, addon:GetOverlayParent())
+    local savedWidth = math.floor(width + 0.5)
+    local savedHeight = math.floor(height + 0.5)
 
     self:SetSetting("spawnAnchorX", x)
     self:SetSetting("spawnAnchorY", y)
-    self:SetSetting("defaultWindowWidth", math.floor(width + 0.5))
-    self:SetSetting("defaultWindowHeight", math.floor(height + 0.5))
+    self:SetSetting("defaultWindowWidth", savedWidth)
+    self:SetSetting("defaultWindowHeight", savedHeight)
 
     if not WhisperManager_Config then
         WhisperManager_Config = {}
     end
     WhisperManager_Config.windowPositions = {}
     addon.sessionWindowSizes = {}
+    addon.sessionWindowPositions = {}
+
+    local function ApplyWindowGeometry(win)
+        if not win then return end
+        if not self:CanChangeAddonFrame(win) then
+            self:QueueWindowAction("spawn-window:" .. tostring(win), function()
+                if self:CanChangeAddonFrame(win) then
+                    win:ClearAllPoints()
+                    win:SetPoint("CENTER", addon:GetOverlayParent(), "CENTER", x, y)
+                    win:SetSize(savedWidth, savedHeight)
+                end
+            end)
+            return
+        end
+        win:ClearAllPoints()
+        win:SetPoint("CENTER", addon:GetOverlayParent(), "CENTER", x, y)
+        win:SetSize(savedWidth, savedHeight)
+    end
 
     for _, win in pairs(self.windows) do
-        if win then
-            win:ClearAllPoints()
-            win:SetPoint("CENTER", addon:GetOverlayParent(), "CENTER", x, y)
-            win:SetSize(math.floor(width + 0.5), math.floor(height + 0.5))
-        end
+        ApplyWindowGeometry(win)
     end
 
     self:SaveSettings()
     self:UpdateSpawnPreviewStatus()
     self:Print("Saved example window as default whisper window size and spawn position. Previous per-chat position overrides were cleared.")
+end
+
+function addon:RefreshWindowFeatureButtons()
+    local showTRP3 = self:GetSetting("enableTRP3Button") == true
+    local showGinvite = self:GetSetting("enableGinviteButton") == true
+    for _, win in pairs(self.windows or {}) do
+        if win then
+            local function ApplyFeatureButtons()
+                if win.trp3Btn then
+                    if showTRP3 then win.trp3Btn:Show() else win.trp3Btn:Hide() end
+                end
+                if win.ginviteBtn then
+                    if showGinvite then win.ginviteBtn:Show() else win.ginviteBtn:Hide() end
+                end
+            end
+            if self:CanChangeAddonFrame(win)
+                and (not win.trp3Btn or self:CanChangeAddonFrame(win.trp3Btn))
+                and (not win.ginviteBtn or self:CanChangeAddonFrame(win.ginviteBtn)) then
+                ApplyFeatureButtons()
+            else
+                self:QueueWindowAction("feature-buttons:" .. tostring(win), ApplyFeatureButtons)
+            end
+        end
+    end
+end
+
+local function CreateSettingDropdown(parent, name, width, options, getValue, setValue)
+    local dropdown = CreateFrame("DropdownButton", name, parent, "WowStyle1DropdownTemplate")
+    dropdown:SetSize(width, 28)
+    dropdown:SetDefaultText(options[1] and options[1].name or "")
+    dropdown:SetupMenu(function(_, rootDescription)
+        for _, option in ipairs(options) do
+            rootDescription:CreateRadio(
+                option.name,
+                function() return getValue() == option.value end,
+                function()
+                    setValue(option.value, option)
+                end
+            )
+        end
+    end)
+    function dropdown:RefreshSelectedText()
+        if self.GenerateMenu then
+            local ok = pcall(self.GenerateMenu, self)
+            if ok then return end
+        end
+        for _, option in ipairs(options) do
+            if option.value == getValue() then
+                if self.SetDefaultText then self:SetDefaultText(option.name) end
+                return
+            end
+        end
+    end
+    dropdown:RefreshSelectedText()
+    return dropdown
+end
+
+local function CreateSettingSlider(parent, name, value, minimum, maximum, width, valueFormatter)
+    local slider = CreateFrame("Frame", name, parent, "MinimalSliderWithSteppersTemplate")
+    slider:SetWidth(width or 280)
+    local eventName = MinimalSliderWithSteppersMixin and MinimalSliderWithSteppersMixin.Event
+        and MinimalSliderWithSteppersMixin.Event.OnValueChanged or "OnValueChanged"
+    local rightLabel = MinimalSliderWithSteppersMixin and MinimalSliderWithSteppersMixin.Label
+        and MinimalSliderWithSteppersMixin.Label.Right
+    local formatters
+    if rightLabel then
+        formatters = {[rightLabel] = valueFormatter or function(v) return tostring(math.floor(v + 0.5)) end}
+    end
+    slider:Init(value, minimum, maximum, math.max(1, maximum - minimum), formatters)
+    function slider:OnSettingChanged(callback)
+        self:RegisterCallback(eventName, function(_, newValue)
+            if self.syncingSetting then return end
+            callback(math.floor(newValue + 0.5))
+        end, self)
+    end
+    function slider:RefreshSetting(newValue)
+        local target = tonumber(newValue) or tonumber(value) or minimum
+        target = math.max(minimum, math.min(maximum, target))
+        self.syncingSetting = true
+        self:SetValue(target)
+        if self.FormatValue then self:FormatValue(target) end
+        self.syncingSetting = false
+    end
+    return slider
 end
 
 function addon:CreateSettingsFrame()
@@ -607,8 +678,15 @@ function addon:CreateSettingsFrame()
         end
     end)
     frame:SetScript("OnHide", function()
-        if addon.spawnPreviewWindow and addon.spawnPreviewWindow:IsShown() then
-            addon.spawnPreviewWindow:Hide()
+        local preview = addon.spawnPreviewWindow
+        if preview and preview:IsShown() then
+            if addon:CanChangeAddonFrame(preview) then
+                preview:Hide()
+            else
+                addon:QueueWindowAction("spawn-preview-hide", function()
+                    if preview:IsShown() then preview:Hide() end
+                end)
+            end
         end
     end)
     
@@ -651,29 +729,15 @@ function addon:CreateSettingsFrame()
     themeLabel:SetPoint("TOPLEFT", 10, yOffset)
     themeLabel:SetText("Appearance & Theme")
     yOffset = yOffset - 32
-    local themeDropdown = CreateFrame("Frame", "WhisperManager_ThemeDropdown", scrollChild, "UIDropDownMenuTemplate")
-    themeDropdown:SetPoint("TOPLEFT", 0, yOffset)
-    UIDropDownMenu_SetWidth(themeDropdown, 230)
-    UIDropDownMenu_Initialize(themeDropdown, function(_, level)
-        for _, option in ipairs(addon.THEME_OPTIONS) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = option.name
-            info.value = option.value
-            info.checked = addon:GetSetting("theme") == option.value
-            info.func = function()
-                addon:SelectTheme(option.value)
-                UIDropDownMenu_SetSelectedValue(themeDropdown, option.value)
-                UIDropDownMenu_SetText(themeDropdown, option.name)
-            end
-            UIDropDownMenu_AddButton(info, level)
-        end
-    end)
+    local themeDropdown = CreateSettingDropdown(scrollChild, "WhisperManager_ThemeDropdown", 230,
+        addon.THEME_OPTIONS,
+        function() return addon:GetSetting("theme") end,
+        function(value)
+            addon:SelectTheme(value)
+        end)
+    themeDropdown:SetPoint("TOPLEFT", 10, yOffset)
     frame.themeDropdown = themeDropdown
-    UIDropDownMenu_SetSelectedValue(themeDropdown, addon:GetSetting("theme"))
-    for _, option in ipairs(addon.THEME_OPTIONS) do
-        if option.value == addon:GetSetting("theme") then UIDropDownMenu_SetText(themeDropdown, option.name) end
-    end
-    yOffset = yOffset - 42
+    yOffset = yOffset - 44
     local themeHint = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     themeHint:SetPoint("TOPLEFT", 10, yOffset)
     themeHint:SetWidth(420)
@@ -687,83 +751,47 @@ function addon:CreateSettingsFrame()
     fontLabel:SetText("Font Family:")
     yOffset = yOffset - 25
     
-    local fontDropdown = CreateFrame("Frame", "WhisperManager_FontDropdown", scrollChild, "UIDropDownMenuTemplate")
-    fontDropdown:SetPoint("TOPLEFT", 0, yOffset)
-    
-    UIDropDownMenu_SetWidth(fontDropdown, 250)
-    UIDropDownMenu_Initialize(fontDropdown, function(self, level)
-        for i, font in ipairs(FONT_OPTIONS) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = font.name
-            info.value = font.path
-            info.func = function(self)
-                addon:SetSetting("fontFamily", self.value)
-                UIDropDownMenu_SetSelectedValue(fontDropdown, self.value)
-                addon:ApplyFontSettings()
-            end
-            info.checked = (addon:GetSetting("fontFamily") == font.path)
-            UIDropDownMenu_AddButton(info, level)
-        end
-    end)
-    
-    UIDropDownMenu_SetSelectedValue(fontDropdown, addon:GetSetting("fontFamily"))
-    yOffset = yOffset - 30
+    local fontDropdown = CreateSettingDropdown(scrollChild, "WhisperManager_FontDropdown", 250, FONT_OPTIONS,
+        function() return addon:GetSetting("fontFamily") end,
+        function(value)
+            addon:SetSetting("fontFamily", value)
+            addon:ApplyFontSettings()
+        end)
+    fontDropdown:SetPoint("TOPLEFT", 10, yOffset)
+    frame.fontDropdown = fontDropdown
+    yOffset = yOffset - 36
     
     -- Message Font Size Section
     local messageSizeLabel = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     messageSizeLabel:SetPoint("TOPLEFT", 10, yOffset)
     messageSizeLabel:SetText("Message Font Size:")
+    yOffset = yOffset - 44
     
-    local messageSizeValue = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    messageSizeValue:SetPoint("LEFT", messageSizeLabel, "RIGHT", 10, 0)
-    messageSizeValue:SetText(tostring(addon:GetSetting("messageFontSize")))
-    messageSizeValue:SetTextColor(1, 1, 1)
-    yOffset = yOffset - 25
-    
-    local messageSizeSlider = CreateFrame("Slider", "WhisperManager_MessageSizeSlider", scrollChild, "OptionsSliderTemplate")
-    messageSizeSlider:SetPoint("TOPLEFT", 5, yOffset)
-    messageSizeSlider:SetMinMaxValues(8, 36)
-    messageSizeSlider:SetValue(addon:GetSetting("messageFontSize"))
-    messageSizeSlider:SetValueStep(1)
-    messageSizeSlider:SetObeyStepOnDrag(true)
-    messageSizeSlider:SetWidth(300)
-    _G[messageSizeSlider:GetName().."Low"]:SetText("8")
-    _G[messageSizeSlider:GetName().."High"]:SetText("36")
-    messageSizeSlider:SetScript("OnValueChanged", function(self, value)
-        value = math.floor(value + 0.5)
-        messageSizeValue:SetText(tostring(value))
+    local messageSizeSlider = CreateSettingSlider(scrollChild, "WhisperManager_MessageSizeSlider",
+        tonumber(addon:GetSetting("messageFontSize")) or 14, 8, 36, 260)
+    messageSizeSlider:SetPoint("TOPLEFT", 6, yOffset)
+    messageSizeSlider:OnSettingChanged(function(value)
         addon:SetSetting("messageFontSize", value)
         addon:ApplyFontSettings()
     end)
-    yOffset = yOffset - 40
+    frame.messageSizeSlider = messageSizeSlider
+    yOffset = yOffset - 50
     
     -- Input Font Size Section
     local inputSizeLabel = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
     inputSizeLabel:SetPoint("TOPLEFT", 10, yOffset)
     inputSizeLabel:SetText("Input Box Font Size:")
+    yOffset = yOffset - 44
     
-    local inputSizeValue = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    inputSizeValue:SetPoint("LEFT", inputSizeLabel, "RIGHT", 10, 0)
-    inputSizeValue:SetText(tostring(addon:GetSetting("inputFontSize")))
-    inputSizeValue:SetTextColor(1, 1, 1)
-    yOffset = yOffset - 25
-    
-    local inputSizeSlider = CreateFrame("Slider", "WhisperManager_InputSizeSlider", scrollChild, "OptionsSliderTemplate")
-    inputSizeSlider:SetPoint("TOPLEFT", 5, yOffset)
-    inputSizeSlider:SetMinMaxValues(8, 36)
-    inputSizeSlider:SetValue(addon:GetSetting("inputFontSize"))
-    inputSizeSlider:SetValueStep(1)
-    inputSizeSlider:SetObeyStepOnDrag(true)
-    inputSizeSlider:SetWidth(300)
-    _G[inputSizeSlider:GetName().."Low"]:SetText("8")
-    _G[inputSizeSlider:GetName().."High"]:SetText("36")
-    inputSizeSlider:SetScript("OnValueChanged", function(self, value)
-        value = math.floor(value + 0.5)
-        inputSizeValue:SetText(tostring(value))
+    local inputSizeSlider = CreateSettingSlider(scrollChild, "WhisperManager_InputSizeSlider",
+        tonumber(addon:GetSetting("inputFontSize")) or 14, 8, 36, 260)
+    inputSizeSlider:SetPoint("TOPLEFT", 6, yOffset)
+    inputSizeSlider:OnSettingChanged(function(value)
         addon:SetSetting("inputFontSize", value)
         addon:ApplyFontSettings()
     end)
-    yOffset = yOffset - 50
+    frame.inputSizeSlider = inputSizeSlider
+    yOffset = yOffset - 56
     
     -- Color Settings Section Header
     -- REMOVED per user request
@@ -793,55 +821,35 @@ function addon:CreateSettingsFrame()
     soundLabel:SetPoint("TOPLEFT", 10, yOffset)
     soundLabel:SetText("Sound:")
 
-    local soundDropdown = CreateFrame("Frame", "WhisperManager_SoundDropdown", scrollChild, "UIDropDownMenuTemplate")
+    local soundDropdown = CreateSettingDropdown(scrollChild, "WhisperManager_SoundDropdown", 140, SOUND_OPTIONS,
+        function() return addon:GetSetting("notificationSound") end,
+        function(value)
+            addon:SetSetting("notificationSound", value)
+        end)
     soundDropdown:SetPoint("LEFT", soundLabel, "RIGHT", 5, 0)
-    UIDropDownMenu_SetWidth(soundDropdown, 75)
-    UIDropDownMenu_Initialize(soundDropdown, function(self, level)
-        for i, sound in ipairs(SOUND_OPTIONS) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = sound.name
-            info.value = sound.soundKit
-            info.func = function(self)
-                addon:SetSetting("notificationSound", self.value)
-                UIDropDownMenu_SetSelectedValue(soundDropdown, self.value)
-            end
-            info.checked = (addon:GetSetting("notificationSound") == sound.soundKit)
-            UIDropDownMenu_AddButton(info, level)
-        end
-    end)
-    UIDropDownMenu_SetSelectedValue(soundDropdown, addon:GetSetting("notificationSound"))
+    frame.soundDropdown = soundDropdown
 
     local channelLabel = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     channelLabel:SetPoint("LEFT", soundDropdown, "RIGHT", 10, 0)
     channelLabel:SetText("Channel:")
 
-    local channelDropdown = CreateFrame("Frame", "WhisperManager_ChannelDropdown", scrollChild, "UIDropDownMenuTemplate")
+    local channelDropdown = CreateSettingDropdown(scrollChild, "WhisperManager_ChannelDropdown", 105, SOUND_CHANNEL_OPTIONS,
+        function() return addon:GetSetting("soundChannel") end,
+        function(value)
+            addon:SetSetting("soundChannel", value)
+        end)
     channelDropdown:SetPoint("LEFT", channelLabel, "RIGHT", 8, 0)
-    UIDropDownMenu_SetWidth(channelDropdown, 90)
-    UIDropDownMenu_Initialize(channelDropdown, function(self, level)
-        for i, channel in ipairs(SOUND_CHANNEL_OPTIONS) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = channel.name
-            info.value = channel.value
-            info.func = function(self)
-                addon:SetSetting("soundChannel", self.value)
-                UIDropDownMenu_SetSelectedValue(channelDropdown, self.value)
-            end
-            info.checked = (addon:GetSetting("soundChannel") == channel.value)
-            UIDropDownMenu_AddButton(info, level)
-        end
-    end)
-    UIDropDownMenu_SetSelectedValue(channelDropdown, addon:GetSetting("soundChannel"))
+    frame.channelDropdown = channelDropdown
 
     local previewBtn = CreateFrame("Button", nil, scrollChild, "UIPanelButtonTemplate")
-    previewBtn:SetSize(70, 20)
+    previewBtn:SetSize(52, 24)
     previewBtn:SetPoint("LEFT", channelDropdown, "RIGHT", 8, 0)
     previewBtn:SetText("Play")
     previewBtn:SetScript("OnClick", function()
         addon:PreviewNotificationSound()
     end)
 
-    yOffset = yOffset - 30
+    yOffset = yOffset - 38
     
     -- Taskbar Alert Checkbox
     local taskbarCheckbox = CreateFrame("CheckButton", nil, scrollChild, "UICheckButtonTemplate")
@@ -864,50 +872,32 @@ function addon:CreateSettingsFrame()
     defaultBehaviorLabel:SetPoint("TOPLEFT", 10, yOffset)
     defaultBehaviorLabel:SetText("Default Behavior:")
 
-    local defaultBehaviorDropdown = CreateFrame("Frame", "WhisperManager_DefaultBehaviorDropdown", scrollChild, "UIDropDownMenuTemplate")
+    local defaultBehaviorDropdown = CreateSettingDropdown(scrollChild, "WhisperManager_DefaultBehaviorDropdown", 280,
+        DEFAULT_BEHAVIOR_OPTIONS,
+        function() return addon:GetSetting("defaultBehavior") end,
+        function(value)
+            addon:SetSetting("defaultBehavior", value)
+        end)
     defaultBehaviorDropdown:SetPoint("LEFT", defaultBehaviorLabel, "RIGHT", 6, 0)
-    UIDropDownMenu_SetWidth(defaultBehaviorDropdown, 280)
-    UIDropDownMenu_Initialize(defaultBehaviorDropdown, function(self, level)
-        for _, option in ipairs(DEFAULT_BEHAVIOR_OPTIONS) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = option.name
-            info.value = option.value
-            info.func = function(self)
-                addon:SetSetting("defaultBehavior", self.value)
-                UIDropDownMenu_SetSelectedValue(defaultBehaviorDropdown, self.value)
-            end
-            info.checked = (addon:GetSetting("defaultBehavior") == option.value)
-            UIDropDownMenu_AddButton(info, level)
-        end
-    end)
-    UIDropDownMenu_SetSelectedValue(defaultBehaviorDropdown, addon:GetSetting("defaultBehavior"))
+    frame.defaultBehaviorDropdown = defaultBehaviorDropdown
 
-    yOffset = yOffset - 34
+    yOffset = yOffset - 38
 
     -- Setting Behavior dropdown
     local settingBehaviorLabel = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     settingBehaviorLabel:SetPoint("TOPLEFT", 10, yOffset)
     settingBehaviorLabel:SetText("Setting Behavior:")
 
-    local settingBehaviorDropdown = CreateFrame("Frame", "WhisperManager_SettingBehaviorDropdown", scrollChild, "UIDropDownMenuTemplate")
+    local settingBehaviorDropdown = CreateSettingDropdown(scrollChild, "WhisperManager_SettingBehaviorDropdown", 220,
+        SETTING_BEHAVIOR_OPTIONS,
+        function() return addon:GetSetting("settingBehavior") end,
+        function(value)
+            addon:SetSetting("settingBehavior", value)
+        end)
     settingBehaviorDropdown:SetPoint("LEFT", settingBehaviorLabel, "RIGHT", 12, 0)
-    UIDropDownMenu_SetWidth(settingBehaviorDropdown, 220)
-    UIDropDownMenu_Initialize(settingBehaviorDropdown, function(self, level)
-        for _, option in ipairs(SETTING_BEHAVIOR_OPTIONS) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = option.name
-            info.value = option.value
-            info.func = function(self)
-                addon:SetSetting("settingBehavior", self.value)
-                UIDropDownMenu_SetSelectedValue(settingBehaviorDropdown, self.value)
-            end
-            info.checked = (addon:GetSetting("settingBehavior") == option.value)
-            UIDropDownMenu_AddButton(info, level)
-        end
-    end)
-    UIDropDownMenu_SetSelectedValue(settingBehaviorDropdown, addon:GetSetting("settingBehavior"))
+    frame.settingBehaviorDropdown = settingBehaviorDropdown
 
-    yOffset = yOffset - 34
+    yOffset = yOffset - 38
 
     -- TRP3 Button Toggle Checkbox
     local trp3Checkbox = CreateFrame("CheckButton", nil, scrollChild, "UICheckButtonTemplate")
@@ -920,17 +910,10 @@ function addon:CreateSettingsFrame()
     trp3Label:SetText("Show 'Open TRP3' Button in Whisper Window")
 
     trp3Checkbox:SetScript("OnClick", function(self)
-        addon:SetSetting("enableTRP3Button", self:GetChecked())
-        for _, win in pairs(addon.windows) do
-            if win.trp3Btn then
-                if self:GetChecked() then
-                    win.trp3Btn:Show()
-                else
-                    win.trp3Btn:Hide()
-                end
-            end
-        end
+        addon:SetSetting("enableTRP3Button", self:GetChecked() == true)
+        addon:RefreshWindowFeatureButtons()
     end)
+    frame.trp3Checkbox = trp3Checkbox
     -- Place Ginvite checkbox directly below TRP3 checkbox
     yOffset = yOffset - 34
 
@@ -945,17 +928,10 @@ function addon:CreateSettingsFrame()
     ginviteLabel:SetText("Show 'Send Guild Invite' Button in Whisper Window")
 
     ginviteCheckbox:SetScript("OnClick", function(self)
-        addon:SetSetting("enableGinviteButton", self:GetChecked())
-        for _, win in pairs(addon.windows) do
-            if win.ginviteBtn then
-                if self:GetChecked() then
-                    win.ginviteBtn:Show()
-                else
-                    win.ginviteBtn:Hide()
-                end
-            end
-        end
+        addon:SetSetting("enableGinviteButton", self:GetChecked() == true)
+        addon:RefreshWindowFeatureButtons()
     end)
+    frame.ginviteCheckbox = ginviteCheckbox
     yOffset = yOffset - 34
     
     -- History Retention Header
@@ -971,26 +947,17 @@ function addon:CreateSettingsFrame()
     retentionLabel:SetText("Automatic Cleanup:")
     yOffset = yOffset - 25
     
-    local retentionDropdown = CreateFrame("Frame", "WhisperManager_RetentionDropdown", scrollChild, "UIDropDownMenuTemplate")
-    retentionDropdown:SetPoint("TOPLEFT", 0, yOffset)
-    UIDropDownMenu_SetWidth(retentionDropdown, 350)
-    UIDropDownMenu_Initialize(retentionDropdown, function(self, level)
-        for i, mode in ipairs(RETENTION_OPTIONS) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = mode.name
-            info.value = mode.value
-            info.func = function(self)
-                addon:SetSetting("historyRetentionMode", self.value)
-                UIDropDownMenu_SetSelectedValue(retentionDropdown, self.value)
-                -- Apply the new policy in batches.
-                addon:RunHistoryRetentionCleanup(true)
-            end
-            info.checked = (addon:GetSetting("historyRetentionMode") == mode.value)
-            UIDropDownMenu_AddButton(info, level)
-        end
-    end)
-    UIDropDownMenu_SetSelectedValue(retentionDropdown, addon:GetSetting("historyRetentionMode"))
-    yOffset = yOffset - 30
+    local retentionDropdown = CreateSettingDropdown(scrollChild, "WhisperManager_RetentionDropdown", 350,
+        RETENTION_OPTIONS,
+        function() return addon:GetSetting("historyRetentionMode") end,
+        function(value)
+            addon:SetSetting("historyRetentionMode", value)
+            -- Apply the new policy in batches.
+            addon:RunHistoryRetentionCleanup(true)
+        end)
+    retentionDropdown:SetPoint("TOPLEFT", 10, yOffset)
+    frame.retentionDropdown = retentionDropdown
+    yOffset = yOffset - 36
     
     -- Info text about retention
     local retentionInfo = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -1004,7 +971,7 @@ function addon:CreateSettingsFrame()
     -- Window Spawn Settings Header
     local spawnHeader = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     spawnHeader:SetPoint("TOPLEFT", 10, yOffset)
-    spawnHeader:SetText("Window Size / Postion")
+    spawnHeader:SetText("Window Size / Position")
     spawnHeader:SetTextColor(1, 0.82, 0)
     yOffset = yOffset - 35
 
@@ -1052,60 +1019,97 @@ function addon:CreateSettingsFrame()
     yOffset = yOffset - 35
     
     frame.appearanceSliders = {}
+    frame.colorSwatches = {}
+    local function RefreshAppearanceSwatch(prefix)
+        local swatch = frame.colorSwatches[prefix]
+        if not swatch then return end
+        local c = addon:GetSetting(prefix .. "Color") or {}
+        swatch:SetBackdropColor(tonumber(c.r) or 0, tonumber(c.g) or 0, tonumber(c.b) or 0,
+            tonumber(addon:GetSetting(prefix .. "Alpha")) or 0.9)
+    end
+    local function RefreshThemeDropdownText()
+        if frame.themeDropdown then frame.themeDropdown:RefreshSelectedText() end
+    end
     for _, spec in ipairs({
-        {"windowBackgroundAlpha", "Chat background transparency", 0, 100},
-        {"titleBarAlpha", "Title bar transparency", 0, 100},
-        {"inputBoxAlpha", "Edit box transparency", 0, 100},
-        {"recentChatBackgroundAlpha", "Recent chats transparency", 0, 100},
-        {"floatingButtonSize", "Launcher button size", 24, 96},
+        {"windowBackgroundAlpha", "windowBackground", "Chat background transparency", 0, 100},
+        {"titleBarAlpha", "titleBar", "Title bar transparency", 0, 100},
+        {"inputBoxAlpha", "inputBox", "Edit box transparency", 0, 100},
+        {"recentChatBackgroundAlpha", "recentChatBackground", "Recent chats transparency", 0, 100},
+        {"floatingButtonSize", nil, "Launcher button size", 24, 96},
     }) do
-        local key, label, minimum, maximum = unpack(spec)
-        local isAlpha = key ~= "floatingButtonSize"
-        local slider = CreateFrame("Slider", "WhisperManager_Appearance_" .. key, scrollChild, "OptionsSliderTemplate")
-        slider:SetPoint("TOPLEFT", 10, yOffset - 18)
-        slider:SetWidth(280)
-        slider:SetMinMaxValues(minimum, maximum)
-        slider:SetValueStep(1)
-        slider:SetObeyStepOnDrag(true)
-        _G[slider:GetName() .. "Low"]:SetText(isAlpha and "Opaque" or "24")
-        _G[slider:GetName() .. "High"]:SetText(isAlpha and "Transparent" or "96")
+        local key, prefix, label, minimum, maximum = unpack(spec)
+        local isAlpha = prefix ~= nil
+        local setting = addon:GetSetting(key)
+        local current = math.floor((isAlpha and (1 - (tonumber(setting) or 0.9)) * 100 or (tonumber(setting) or 64)) + 0.5)
+        local valueLabel = scrollChild:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        valueLabel:SetPoint("TOPLEFT", 10, yOffset)
+        valueLabel:SetText(label)
+        local slider = CreateSettingSlider(scrollChild, "WhisperManager_Appearance_" .. key,
+            current, minimum, maximum, 240,
+            function(v)
+                v = math.floor(v + 0.5)
+                return tostring(v) .. (isAlpha and "%" or " px")
+            end)
+        slider:SetPoint("TOPLEFT", 6, yOffset - 24)
         function slider:RefreshSetting()
-            local setting = addon:GetSetting(key)
-            local value = math.floor((isAlpha and (1 - setting) * 100 or setting) + 0.5)
+            local value = addon:GetSetting(key)
+            local mapped = math.floor((isAlpha and (1 - (tonumber(value) or 0.9)) * 100 or (tonumber(value) or 64)) + 0.5)
+            mapped = math.max(minimum, math.min(maximum, mapped))
             self.syncingSetting = true
-            self:SetValue(value)
+            self:SetValue(mapped)
+            if self.FormatValue then self:FormatValue(mapped) end
             self.syncingSetting = false
-            _G[self:GetName() .. "Text"]:SetText(label .. ": " .. value .. (isAlpha and "%" or " px"))
         end
-        slider:SetScript("OnValueChanged", function(self, value)
-            if self.syncingSetting then return end
-            value = math.floor(value + 0.5)
+        slider:OnSettingChanged(function(value)
+            value = math.max(minimum, math.min(maximum, value))
             addon:SetSetting(key, isAlpha and (1 - value / 100) or value)
-            addon:ApplyAppearanceSettings()
+            if isAlpha then
+                -- Update only this surface's fill color; avoid rebuilding the
+                -- entire theme and every control on each slider drag tick.
+                if addon.ApplyThemeSurfaceColor then
+                    addon:ApplyThemeSurfaceColor(prefix)
+                end
+                RefreshAppearanceSwatch(prefix)
+                addon:SetSetting("theme", "custom")
+                RefreshThemeDropdownText()
+            else
+                if addon.ApplyFloatingButtonSize then addon:ApplyFloatingButtonSize() end
+            end
         end)
-        slider:RefreshSetting()
         frame.appearanceSliders[#frame.appearanceSliders + 1] = slider
-        yOffset = yOffset - 64
+        yOffset = yOffset - 80
+    end
+
+    local function OnColorSettingChanged(prefix)
+        if addon.ApplyThemeSurfaceColor then
+            addon:ApplyThemeSurfaceColor(prefix)
+        end
+        RefreshAppearanceSwatch(prefix)
+        RefreshThemeDropdownText()
     end
 
     -- Window Background
-    frame.windowBg = CreateColorAlphaPicker(scrollChild, "Window Background:", "windowBackgroundColor", 
-        "windowBackgroundAlpha", 10, yOffset, function() addon:ApplyAppearanceSettings() end)
+    frame.windowBg = CreateColorAlphaPicker(scrollChild, "Window Background:", "windowBackgroundColor",
+        "windowBackgroundAlpha", 10, yOffset, function() OnColorSettingChanged("windowBackground") end)
+    frame.colorSwatches.windowBackground = frame.windowBg
     yOffset = yOffset - 35
     
     -- Title Bar
-    frame.titleBar = CreateColorAlphaPicker(scrollChild, "Title Bar:", "titleBarColor", 
-        "titleBarAlpha", 10, yOffset, function() addon:ApplyAppearanceSettings() end)
+    frame.titleBar = CreateColorAlphaPicker(scrollChild, "Title Bar:", "titleBarColor",
+        "titleBarAlpha", 10, yOffset, function() OnColorSettingChanged("titleBar") end)
+    frame.colorSwatches.titleBar = frame.titleBar
     yOffset = yOffset - 35
     
     -- Input Box
-    frame.inputBox = CreateColorAlphaPicker(scrollChild, "Input Box:", "inputBoxColor", 
-        "inputBoxAlpha", 10, yOffset, function() addon:ApplyAppearanceSettings() end)
+    frame.inputBox = CreateColorAlphaPicker(scrollChild, "Input Box:", "inputBoxColor",
+        "inputBoxAlpha", 10, yOffset, function() OnColorSettingChanged("inputBox") end)
+    frame.colorSwatches.inputBox = frame.inputBox
     yOffset = yOffset - 35
     
     -- Recent Chat Window
-    frame.recentChat = CreateColorAlphaPicker(scrollChild, "Recent Chat Window:", "recentChatBackgroundColor", 
-        "recentChatBackgroundAlpha", 10, yOffset, function() addon:ApplyAppearanceSettings() end)
+    frame.recentChat = CreateColorAlphaPicker(scrollChild, "Recent Chat Window:", "recentChatBackgroundColor",
+        "recentChatBackgroundAlpha", 10, yOffset, function() OnColorSettingChanged("recentChatBackground") end)
+    frame.colorSwatches.recentChatBackground = frame.recentChat
     yOffset = yOffset - 60
     
     yOffset = yOffset - 12
@@ -1120,59 +1124,38 @@ function addon:CreateSettingsFrame()
     resetBtn:SetText("Reset Defaults")
     resetBtn:SetScript("OnClick", function()
         for key, value in pairs(DEFAULT_SETTINGS) do
-            addon:SetSetting(key, value)
+            addon:SetSetting(key, CopyValue(value))
         end
-        
-        -- Update UI
-        UIDropDownMenu_SetSelectedValue(fontDropdown, DEFAULT_SETTINGS.fontFamily)
-        UIDropDownMenu_Initialize(fontDropdown, fontDropdown.initialize)
-        messageSizeSlider:SetValue(DEFAULT_SETTINGS.messageFontSize)
-        inputSizeSlider:SetValue(DEFAULT_SETTINGS.inputFontSize)
-        UIDropDownMenu_SetSelectedValue(soundDropdown, DEFAULT_SETTINGS.notificationSound)
-        UIDropDownMenu_Initialize(soundDropdown, soundDropdown.initialize)
-        UIDropDownMenu_SetSelectedValue(channelDropdown, DEFAULT_SETTINGS.soundChannel)
-        UIDropDownMenu_Initialize(channelDropdown, channelDropdown.initialize)
-        taskbarCheckbox:SetChecked(DEFAULT_SETTINGS.enableTaskbarAlert)
-        addon:InitializeSilentModeState()
-        UIDropDownMenu_SetSelectedValue(defaultBehaviorDropdown, DEFAULT_SETTINGS.defaultBehavior)
-        UIDropDownMenu_Initialize(defaultBehaviorDropdown, defaultBehaviorDropdown.initialize)
-        UIDropDownMenu_SetSelectedValue(settingBehaviorDropdown, DEFAULT_SETTINGS.settingBehavior)
-        UIDropDownMenu_Initialize(settingBehaviorDropdown, settingBehaviorDropdown.initialize)
-        UIDropDownMenu_SetSelectedValue(retentionDropdown, DEFAULT_SETTINGS.historyRetentionMode)
-        UIDropDownMenu_Initialize(retentionDropdown, retentionDropdown.initialize)
 
-        if addon.spawnPreviewWindow then
-            addon.spawnPreviewWindow:ClearAllPoints()
-            addon.spawnPreviewWindow:SetPoint("CENTER", addon:GetOverlayParent(), "CENTER", DEFAULT_SETTINGS.spawnAnchorX, DEFAULT_SETTINGS.spawnAnchorY)
-            addon.spawnPreviewWindow:SetSize(DEFAULT_SETTINGS.defaultWindowWidth, DEFAULT_SETTINGS.defaultWindowHeight)
+        -- Update UI controls
+        taskbarCheckbox:SetChecked(DEFAULT_SETTINGS.enableTaskbarAlert == true)
+        trp3Checkbox:SetChecked(DEFAULT_SETTINGS.enableTRP3Button == true)
+        ginviteCheckbox:SetChecked(DEFAULT_SETTINGS.enableGinviteButton == true)
+        addon:InitializeSilentModeState()
+        addon:RefreshWindowFeatureButtons()
+        messageSizeSlider:RefreshSetting(DEFAULT_SETTINGS.messageFontSize)
+        inputSizeSlider:RefreshSetting(DEFAULT_SETTINGS.inputFontSize)
+        for _, dropdown in ipairs({themeDropdown, fontDropdown, soundDropdown, channelDropdown,
+            defaultBehaviorDropdown, settingBehaviorDropdown, retentionDropdown}) do
+            dropdown:RefreshSelectedText()
+        end
+
+        local preview = addon.spawnPreviewWindow
+        if preview then
+            local function ResetPreview()
+                if not addon:CanChangeAddonFrame(preview) then
+                    addon:QueueWindowAction("reset-preview", ResetPreview)
+                    return
+                end
+                preview:ClearAllPoints()
+                preview:SetPoint("CENTER", addon:GetOverlayParent(), "CENTER",
+                    DEFAULT_SETTINGS.spawnAnchorX, DEFAULT_SETTINGS.spawnAnchorY)
+                preview:SetSize(DEFAULT_SETTINGS.defaultWindowWidth, DEFAULT_SETTINGS.defaultWindowHeight)
+            end
+            ResetPreview()
         end
         addon:UpdateSpawnPreviewStatus()
-        
-        -- Update appearance color swatches
-        if frame.windowBg then
-            local bgColor = DEFAULT_SETTINGS.windowBackgroundColor
-            local bgAlpha = DEFAULT_SETTINGS.windowBackgroundAlpha
-            frame.windowBg:SetBackdropColor(bgColor.r, bgColor.g, bgColor.b, bgAlpha)
-        end
-        
-        if frame.titleBar then
-            local titleColor = DEFAULT_SETTINGS.titleBarColor
-            local titleAlpha = DEFAULT_SETTINGS.titleBarAlpha
-            frame.titleBar:SetBackdropColor(titleColor.r, titleColor.g, titleColor.b, titleAlpha)
-        end
-        
-        if frame.inputBox then
-            local inputColor = DEFAULT_SETTINGS.inputBoxColor
-            local inputAlpha = DEFAULT_SETTINGS.inputBoxAlpha
-            frame.inputBox:SetBackdropColor(inputColor.r, inputColor.g, inputColor.b, inputAlpha)
-        end
-        
-        if frame.recentChat then
-            local recentColor = DEFAULT_SETTINGS.recentChatBackgroundColor
-            local recentAlpha = DEFAULT_SETTINGS.recentChatBackgroundAlpha
-            frame.recentChat:SetBackdropColor(recentColor.r, recentColor.g, recentColor.b, recentAlpha)
-        end
-        
+
         addon:ApplyFontSettings()
         addon:ApplyAppearanceSettings()
         addon:DebugMessage("Settings reset to defaults.")
@@ -1180,14 +1163,20 @@ function addon:CreateSettingsFrame()
     
     function frame:RefreshThemeSwatches()
         for _, slider in ipairs(self.appearanceSliders or {}) do slider:RefreshSetting() end
-        for _, spec in ipairs({{self.windowBg, "windowBackground"}, {self.titleBar, "titleBar"}, {self.inputBox, "inputBox"}, {self.recentChat, "recentChatBackground"}}) do
-            local c = addon:GetSetting(spec[2] .. "Color")
-            spec[1]:SetBackdropColor(c.r, c.g, c.b, addon:GetSetting(spec[2] .. "Alpha"))
+        for prefix, swatch in pairs(self.colorSwatches or {}) do
+            if swatch then
+                local c = addon:GetSetting(prefix .. "Color") or {}
+                swatch:SetBackdropColor(tonumber(c.r) or 0, tonumber(c.g) or 0, tonumber(c.b) or 0,
+                    tonumber(addon:GetSetting(prefix .. "Alpha")) or 0.9)
+            end
         end
-        UIDropDownMenu_SetSelectedValue(themeDropdown, addon:GetSetting("theme"))
-        for _, option in ipairs(addon.THEME_OPTIONS) do
-            if option.value == addon:GetSetting("theme") then UIDropDownMenu_SetText(themeDropdown, option.name) end
+        for _, dropdown in ipairs({self.themeDropdown, self.fontDropdown, self.soundDropdown, self.channelDropdown,
+            self.defaultBehaviorDropdown, self.settingBehaviorDropdown, self.retentionDropdown}) do
+            if dropdown and dropdown.RefreshSelectedText then dropdown:RefreshSelectedText() end
         end
+        if self.taskbarCheckbox then self.taskbarCheckbox:SetChecked(addon:GetSetting("enableTaskbarAlert") == true) end
+        if self.trp3Checkbox then self.trp3Checkbox:SetChecked(addon:GetSetting("enableTRP3Button") == true) end
+        if self.ginviteCheckbox then self.ginviteCheckbox:SetChecked(addon:GetSetting("enableGinviteButton") == true) end
     end
     addon:RegisterThemeFrame(frame, "settings")
     addon.settingsFrame = frame
@@ -1198,28 +1187,27 @@ function addon:ToggleSettingsFrame()
     if not self.settingsFrame then
         self:CreateSettingsFrame()
     end
-    
-    if self.settingsFrame:IsShown() then
-        self.settingsFrame:Hide()
+    local frame = self.settingsFrame
+
+    if frame:IsShown() then
+        if self:CanChangeAddonFrame(frame) then
+            frame:Hide()
+        else
+            self:QueueWindowAction("settings-visibility", function()
+                if frame:IsShown() then frame:Hide() end
+            end)
+        end
     else
-        self.settingsFrame:Show()
-        self:UpdateSpawnPreviewStatus()
-        -- Refresh all window buttons when settings frame is shown
-        for _, win in pairs(addon.windows) do
-            if win.trp3Btn then
-                if addon:GetSetting("enableTRP3Button") then
-                    win.trp3Btn:Show()
-                else
-                    win.trp3Btn:Hide()
-                end
-            end
-            if win.ginviteBtn then
-                if addon:GetSetting("enableGinviteButton") then
-                    win.ginviteBtn:Show()
-                else
-                    win.ginviteBtn:Hide()
-                end
-            end
+        local function ShowSettings()
+            if not frame:IsShown() then frame:Show() end
+            self:UpdateSpawnPreviewStatus()
+            -- Refresh all window buttons when settings frame is shown
+            self:RefreshWindowFeatureButtons()
+        end
+        if self:CanChangeAddonFrame(frame) then
+            ShowSettings()
+        else
+            self:QueueWindowAction("settings-visibility", ShowSettings)
         end
     end
 end

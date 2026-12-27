@@ -76,7 +76,8 @@ a:QueueWindowAction('focus',function() calls=calls+10 end)
 a:FlushDeferredWindowActions(); assert(calls==0)
 combat=false; a:FlushDeferredWindowActions(); assert(calls==10)
 a:QueueWindowAction('recent',function() calls=calls+100 end)
-a:CancelDeferredWindowActions(); a:FlushDeferredWindowActions(); assert(calls==10)
+a:QueueWindowAction('visibility:c_Test',function() calls=calls+1000 end)
+a:CancelDeferredWindowActions(); a:FlushDeferredWindowActions(); assert(calls==110)
 -- Fallback for older clients, and fail-closed behavior for unexpected API errors.
 C_RestrictedActions=nil; combat=true
 assert(a:CanChangeAddonFrame({IsProtected=function() return false end}))

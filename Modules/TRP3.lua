@@ -72,11 +72,24 @@ function addon:SetupTRP3Integration(TRP3_API)
         return name
     end
 
+    local function IsInCombatSafe()
+        if type(InCombatLockdown) ~= "function" then return false end
+        local ok, inCombat = pcall(InCombatLockdown)
+        if not ok then return true end
+        if addon.IsPlainTrue then return addon:IsPlainTrue(inCombat) end
+        if type(inCombat) ~= "boolean" then return true end
+        local okCmp, result = pcall(function() return inCombat == true end)
+        return not okCmp or result == true
+    end
+
     local function SafeIsOOC()
         if not isOOC then return false end
         local ok, val = pcall(isOOC)
-        if ok then return val and true or false end
-        return false
+        if not ok then return false end
+        if addon.IsPlainTrue then return addon:IsPlainTrue(val) end
+        if type(val) ~= "boolean" then return false end
+        local okCmp, result = pcall(function() return val == true end)
+        return okCmp and result == true
     end
 
     local function FormatProfileIcon(asset)
@@ -91,7 +104,7 @@ function addon:SetupTRP3Integration(TRP3_API)
 
     --- Get RP name for a character (plain text, no color codes)
     local function GetRPName(charName)
-        if not charName or charName == "" or SafeIsOOC() then return nil end
+        if not charName or type(charName) ~= "string" or charName == "" or SafeIsOOC() then return nil end
         if not getFullname then return nil end
         
         -- Parse name and realm from input
@@ -104,7 +117,7 @@ function addon:SetupTRP3Integration(TRP3_API)
 
         -- Protected call to getFullname to catch any TRP3 errors
         local success, rpName = pcall(getFullname, unitID)
-        if success and rpName and rpName ~= "" then
+        if success and type(rpName) == "string" and rpName ~= "" then
             local shortName = name
             if rpName ~= shortName then return rpName end
         end
@@ -129,12 +142,9 @@ function addon:SetupTRP3Integration(TRP3_API)
 
         -- During combat, skip Player-object creation entirely: TRP3's Player
         -- layer is the taint-sensitive part. Plain RP name is taint-free.
-        if type(InCombatLockdown) == "function" then
-            local ok, inCombat = pcall(InCombatLockdown)
-            if ok and inCombat then
-                addon:DebugMessage("[TRP3:GetRPNameWithColor] In combat, returning plain name")
-                return rpName
-            end
+        if IsInCombatSafe() then
+            addon:DebugMessage("[TRP3:GetRPNameWithColor] In combat, returning plain name")
+            return rpName
         end
 
         local color = nil
@@ -211,6 +221,11 @@ function addon:SetupTRP3Integration(TRP3_API)
 
     --- Get player's own RP name (plain text, no color codes)
     local function GetMyRPName()
+        -- TRP3's current-user Player object is taint-sensitive during combat.
+        if IsInCombatSafe() then
+            addon:DebugMessage("[TRP3:GetMyRPName] In combat, skipping own RP name")
+            return nil
+        end
         addon:DebugMessage("[TRP3:GetMyRPName] Starting - isOOC:", SafeIsOOC())
         if SafeIsOOC() then
             addon:DebugMessage("[TRP3:GetMyRPName] OOC mode is active, returning nil")
@@ -231,8 +246,8 @@ function addon:SetupTRP3Integration(TRP3_API)
         -- Try to get first name + last name from profile
         local okFirst, firstName = pcall(player.GetFirstName, player)
         local okLast, lastName = pcall(player.GetLastName, player)
-        if not okFirst then firstName = nil end
-        if not okLast then lastName = nil end
+        if not okFirst or type(firstName) ~= "string" then firstName = nil end
+        if not okLast or type(lastName) ~= "string" then lastName = nil end
         addon:DebugMessage("[TRP3:GetMyRPName] FirstName:", firstName, "LastName:", lastName)
         
         local name = nil
@@ -251,6 +266,8 @@ function addon:SetupTRP3Integration(TRP3_API)
 
     --- Get player's own RP name with color coding and icon
     local function GetMyRPNameWithColor()
+        -- Skip the whole TRP3 Player-object path during combat.
+        if IsInCombatSafe() then return nil end
         local name = GetMyRPName()
         if not name then return nil end
         name = addon:EscapeWhisperText(name)

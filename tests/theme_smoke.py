@@ -34,6 +34,7 @@ function methods:SetSize(width,height) self.width=width; self.height=height end
 function methods:GetChildren() return unpack(self.children) end
 function methods:GetRegions() return unpack(self.regions) end
 function methods:GetObjectType() return self.kind end
+function methods:IsProtected() return false end
 function methods:GetName() return self.name end
 function methods:GetFont() return 'Fonts\\ARIALN.TTF',14,'' end
 function methods:GetFrameLevel() return self.level or 1 end

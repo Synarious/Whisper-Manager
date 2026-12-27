@@ -74,6 +74,15 @@ local function OpenRecentChat(row, button)
 
     addon:DebugMessage("[RecentChats] Click handler called for playerKey:", chat.playerKey)
 
+    -- Opening a conversation sends the read acknowledgement and can pull in a
+    -- window; do not consume the unread state when chat is restricted.
+    local restriction = addon:GetWhisperRestrictionReason()
+    if restriction then
+        addon:Print("|cffff8800" .. tostring(restriction) .. "|r")
+        addon:RefreshRecentChatsRestrictionStatus()
+        return
+    end
+
     addon:MarkChatAsRead(chat.playerKey)
 
     local ok, opened = pcall(function()
@@ -82,12 +91,13 @@ local function OpenRecentChat(row, button)
         end
         local battleTag = chat.playerKey:match("bnet_(.+)")
         if not battleTag then return false end
-        local friendCount = BNGetNumFriends()
+        local friendCount = BNGetNumFriends() or 0
         for i = 1, friendCount do
             local accountInfo = C_BattleNet.GetFriendAccountInfo(i)
-            if accountInfo and not addon:IsSecretValue(accountInfo.battleTag)
-                and not addon:IsSecretValue(accountInfo.bnetAccountID) and accountInfo.battleTag == battleTag then
-                return addon:OpenBNetConversation(accountInfo.bnetAccountID, chat.displayName)
+            local tag = addon:GetReadableBNetField(accountInfo, "battleTag")
+            local accountID = addon:GetReadableBNetField(accountInfo, "bnetAccountID")
+            if type(tag) == "string" and tag == battleTag and accountID ~= nil then
+                return addon:OpenBNetConversation(accountID, chat.displayName)
             end
         end
         addon:Print("|cffff8800BattleNet friend not found. They may have been removed from your friends list.|r")
@@ -219,26 +229,12 @@ function addon:CreateRecentChatsFrame()
     frame.showAllLabel:SetPoint("LEFT", frame.showAllCheckbox, "RIGHT", 2, 0)
     frame.showAllLabel:SetText("All")
     
-    -- Combat status indicator
+    -- Chat restriction indicator. Updated by restriction events, not polling.
     frame.combatWarning = frame:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     frame.combatWarning:SetPoint("TOP", 0, -30)
     frame.combatWarning:SetTextColor(1, 0.5, 0)
-    frame.combatWarning:SetText("|cffff8800⚔ In Combat - New windows queued|r")
+    frame.combatWarning:SetText("Chat restricted - use default chat")
     frame.combatWarning:Hide()
-    
-    -- Chat restrictions and combat are separate; ordinary windows remain usable.
-    frame:SetScript("OnUpdate", function(self, elapsed)
-        self.restrictionElapsed = (self.restrictionElapsed or 0) + elapsed
-        if self.restrictionElapsed < 0.25 then return end
-        self.restrictionElapsed = 0
-        local reason = addon:GetWhisperRestrictionReason()
-        if reason then
-            self.combatWarning:SetText("Chat restricted - use default chat")
-            self.combatWarning:Show()
-        else
-            self.combatWarning:Hide()
-        end
-    end)
 
     -- Close button
     frame.closeBtn = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
@@ -272,8 +268,21 @@ function addon:CreateRecentChatsFrame()
     
     -- Initial population
     addon:RefreshRecentChats()
+    addon:RefreshRecentChatsRestrictionStatus()
     
     return frame
+end
+
+function addon:RefreshRecentChatsRestrictionStatus()
+    local frame = self.recentChatsFrame
+    if not frame or not frame.combatWarning then return end
+    local reason = self:GetWhisperRestrictionReason()
+    if reason then
+        frame.combatWarning:SetText("Chat restricted - use default chat")
+        frame.combatWarning:Show()
+    else
+        frame.combatWarning:Hide()
+    end
 end
 
 function addon:RefreshRecentChats()
@@ -353,6 +362,7 @@ function addon:RefreshRecentChats()
     
     frame.SetConversationListItems(chats, frame.listFilter ~= filterText or frame.listShowAll ~= showAll)
     frame.listFilter, frame.listShowAll = filterText, showAll
+    self:RefreshRecentChatsRestrictionStatus()
 end
 
 function addon:SaveRecentChatsPosition()
@@ -399,6 +409,7 @@ function addon:ToggleRecentChatsFrame()
         self.recentChatsFrame:Hide()
     else
         self:RefreshRecentChats()
+        self:RefreshRecentChatsRestrictionStatus()
         self.recentChatsFrame:Show()
     end
 end

@@ -241,9 +241,7 @@ function addon:AddMessageToHistory(playerKey, displayName, author, message, clas
     
     -- Use optimized format: m = message, a = author, t = timestamp, c = class token (optional)
     -- Use actual character name with realm (normalized, no spaces)
-    local playerName, playerRealm = UnitName("player")
-    local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-    local fullPlayerName = playerName .. "-" .. realm
+    local fullPlayerName = self:GetFullPlayerName() or "Me"
     local authorName = (author == "Me") and fullPlayerName or author
     
     -- Build entry with class ID if available (convert token to numeric ID for compact storage)
@@ -290,12 +288,15 @@ local function ColorCode(color, fallback)
     return string.format("|cff%02x%02x%02x", color.r * 255, color.g * 255, color.b * 255)
 end
 
-local function FormatHistoryLine(self, window, playerKey, entry, playerName, fullPlayerName)
-    local timestamp = self.GetHistoryTimestamp(entry)
+function addon:FormatHistoryLine(window, playerKey, entry, playerName, fullPlayerName)
+    local self = self
+    if not window or type(entry) ~= "table" then return end
+    local timestamp = HistoryTimestamp(entry)
     if not timestamp then return end
     local author = entry.a or entry.author
     local message = entry.m or entry.message
     if type(author) ~= "string" or type(message) ~= "string" then return end
+    if self:IsSecretValue(author) or self:IsSecretValue(message) then return end
     if window.isBNet then author = self:ResolveBNetID(author, playerKey) end
     if not author then return end
 
@@ -346,13 +347,15 @@ local function FormatHistoryLine(self, window, playerKey, entry, playerName, ful
     return timeString .. " " .. coloredAuthor .. " " .. color .. body .. "|r", timestamp
 end
 
-local function PlayerNames()
-    local name, realm = UnitName("player")
-    return name, name .. "-" .. (realm or GetRealmName()):gsub("%s+", "")
+local function PlayerNames(self)
+    local full = self:GetFullPlayerName()
+    if not full then return nil, nil end
+    local name = full:match("^([^%-]+)") or full
+    return name, full
 end
 
 local function AppendHistoryLine(self, window, playerKey, entry, playerName, fullPlayerName)
-    local formatted, timestamp = FormatHistoryLine(self, window, playerKey, entry, playerName, fullPlayerName)
+    local formatted, timestamp = self:FormatHistoryLine(window, playerKey, entry, playerName, fullPlayerName)
     if not formatted then return 0 end
     local added = 1
     local previous = window.__wm_lastMessageTimestamp
@@ -385,10 +388,10 @@ function addon:DisplayHistory(window, playerKey, preserveScroll)
         return
     end
 
-    if window.Title then
+    if window.title then
         local displayName = self:GetDisplayNameFromKey(playerKey)
         window.playerDisplay = displayName
-        window.Title:SetText((window.isBNet and "BNet: " or "Whisper: ") .. self:EscapeWhisperText(displayName))
+        window.title:SetText((window.isBNet and "BNet: " or "Whisper: ") .. self:EscapeWhisperText(displayName))
     end
 
     local count = #history
@@ -399,7 +402,7 @@ function addon:DisplayHistory(window, playerKey, preserveScroll)
     frame:SetMaxLines(math.max(self.MAX_HISTORY_LINES, limit) * 2 + 1)
     frame:AddMessage(startIndex > 1 and "== Scroll up for older messages ==" or "== Start of saved history ==", 1, 0.82, 0)
 
-    local playerName, fullPlayerName = PlayerNames()
+    local playerName, fullPlayerName = PlayerNames(self)
     for i = startIndex, count do
         AppendHistoryLine(self, window, playerKey, history[i], playerName, fullPlayerName)
     end
@@ -431,7 +434,7 @@ function addon:AddMessageToWindow(playerKey, entry, rebuild)
     end
 
     local offset = frame.GetScrollOffset and frame:GetScrollOffset() or 0
-    local playerName, fullPlayerName = PlayerNames()
+    local playerName, fullPlayerName = PlayerNames(self)
     local added = AppendHistoryLine(self, window, playerKey, entry, playerName, fullPlayerName)
     window.__wm_historyTail = entry
     window.__wm_historyLoadedCount = math.min(#history, window.__wm_historyLoadedCount + 1)
@@ -471,11 +474,10 @@ function addon:UpdateRecentChat(playerKey, displayName, isBNet, author)
     
     -- Determine if message is unread
     local isRead = false
-    local playerName, playerRealm = UnitName("player")
-    local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-    local fullPlayerName = playerName .. "-" .. realm
+    local fullPlayerName = self:GetFullPlayerName()
+    local playerName = fullPlayerName and fullPlayerName:match("^([^%-]+)") or nil
     
-    if author == "Me" or author == playerName or author == fullPlayerName then
+    if author == "Me" or (playerName and author == playerName) or (fullPlayerName and author == fullPlayerName) then
         isRead = true
     else
         -- Check if window is focused
@@ -749,8 +751,8 @@ function addon:CleanupEmptyHistoryEntries()
     end
     
     if removedCount > 0 then
-        if addon.DebugMode then
-            print(string.format("[WM] Removed %d empty history entr%s", 
+        if addon.debugEnabled then
+            addon:DebugMessage(string.format("[Data] Removed %d empty history entr%s",
                 removedCount, removedCount ~= 1 and "ies" or "y"))
         end
     end
@@ -822,7 +824,19 @@ function addon:ResolveConversationKey(key)
     return aliases[folded]
 end
 
+local function SafeAmbiguate(self, name, rule)
+    if type(Ambiguate) ~= "function" or self:IsSecretValue(name) or type(name) ~= "string" then
+        return nil
+    end
+    local ok, result = pcall(Ambiguate, name, rule)
+    if not ok or self:IsSecretValue(result) or type(result) ~= "string" or result == "" then
+        return nil
+    end
+    return result
+end
+
 function addon:ResolvePlayerIdentifiers(playerName)
+    if self:IsSecretValue(playerName) or type(playerName) ~= "string" then return nil end
     local trimmed = self:TrimWhitespace(playerName)
     if not trimmed or trimmed == "" then return nil end
 
@@ -845,8 +859,8 @@ function addon:ResolvePlayerIdentifiers(playerName)
     end
 
     local target = trimmed
-    local okAmbiguate, ambiguatedTarget = pcall(Ambiguate, trimmed, "none")
-    if okAmbiguate and ambiguatedTarget and ambiguatedTarget ~= "" then
+    local ambiguatedTarget = SafeAmbiguate(self, trimmed, "none")
+    if ambiguatedTarget then
         target = ambiguatedTarget
     end
 
@@ -865,17 +879,15 @@ function addon:ResolvePlayerIdentifiers(playerName)
         if not okRealm then return nil end
         canonicalKey = "c_" .. baseName .. "-" .. normalizedRealm
     else
-        local realmName = GetRealmName()
-        local okRealm, currentRealm = pcall(string.gsub, realmName, "%s+", "")
-        if not okRealm then return nil end
+        local currentRealm = self:GetRealmNameSafe()
         canonicalKey = "c_" .. baseName .. "-" .. currentRealm
     end
 
     canonicalKey = self:ResolveConversationKey(canonicalKey)
     target = canonicalKey:sub(3)
     local display = baseName
-    local okDisplay, ambiguatedDisplay = pcall(Ambiguate, trimmed, "short")
-    if okDisplay and ambiguatedDisplay and ambiguatedDisplay ~= "" then
+    local ambiguatedDisplay = SafeAmbiguate(self, trimmed, "short")
+    if ambiguatedDisplay then
         display = ambiguatedDisplay
     end
 

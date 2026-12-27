@@ -34,7 +34,9 @@ function addon:GetOverlayParent()
         return housingFrame
     end
 
-    return WorldFrame
+    -- Never unconditionally reparent to WorldFrame while UIParent is hidden;
+    -- keep the existing parent until a visible overlay parent is available.
+    return nil
 end
 
 --- Apply overlay settings (parent only, keep DIALOG strata for dropdown compatibility)
@@ -175,10 +177,10 @@ function addon:Initialize()
     end
     
     -- Add current character to character database
-    local playerName, playerRealm = UnitName("player")
-    local realm = (playerRealm or GetRealmName()):gsub("%s+", "")
-    local fullPlayerName = playerName .. "-" .. realm
-    WhisperManager_CharacterDB[fullPlayerName] = true
+    local fullPlayerName = self.GetFullPlayerName and self:GetFullPlayerName() or nil
+    if fullPlayerName and fullPlayerName ~= "" then
+        WhisperManager_CharacterDB[fullPlayerName] = true
+    end
     
     -- Scan existing BNet conversation history to find all our character names
     if WhisperManager_HistoryDB then
@@ -197,7 +199,7 @@ function addon:Initialize()
             end
         end
         if charactersFound > 0 then
-            DEFAULT_CHAT_FRAME:AddMessage("|cff00ff00WhisperManager:|r Found " .. charactersFound .. " additional character(s) in BNet history")
+            self:DebugMessage("Found " .. charactersFound .. " additional character(s) in BNet history")
         end
     end
     
@@ -356,7 +358,7 @@ function addon:HandleSlashCommand(message)
         self:Print("Usage:")
         self:Print("/wmgr debug [on|off|toggle] - Control diagnostic chat output.")
         self:Print("/wmgr reset_positions - Reset saved window positions.")
-        self:Print("/wmgr recover - Restore the latest saved unsent whisper.")
+        self:Print("/wmgr recover [name] - Restore the latest (or named) saved unsent whisper.")
         self:Print("/wmgr history - Browse all saved conversations.")
         self:Print("/wmgr reset_all_data - [Dangerous]  Clear all saved data (history, windows, config).")
         self:Print("/wmgr delete_data_retention_test - [Dangerous] Data retention cleanup (keep 3 recent, delete older than 2 min).")
@@ -385,7 +387,7 @@ function addon:HandleSlashCommand(message)
             self:SetDebugEnabled(not self.debugEnabled)
         end
     elseif command == "recover" then
-        self:RecoverUnsentWhisper()
+        self:RecoverUnsentWhisper(rest and rest ~= "" and rest or nil)
     elseif command == "history" then
         self:ToggleHistoryFrame()
     elseif command == "reset_positions" then
@@ -395,6 +397,7 @@ function addon:HandleSlashCommand(message)
         WhisperManager_WindowDB = {}
         WhisperManager_Config = {}
         WhisperManager_RecentChats = {}
+        WhisperManager_CharacterDB = {}
         self:Print("|cffff0000All WhisperManager data has been cleared!|r")
         self:Print("Please /reload to apply changes.")
     elseif command == "delete_data_retention_test" then
@@ -460,7 +463,8 @@ local function GetActiveWhisperManagerEditBox()
     if type(GetKeyboardFocusFn) == "function" then
         local keyboardFocus = GetKeyboardFocusFn()
         if keyboardFocus ~= editBox then
-            addon.EditBoxInFocus = nil
+            -- Blizzard may briefly focus its own editbox; do not discard the
+            -- tracked WhisperManager input just because focus moved for a frame.
             return nil
         end
     end
@@ -483,39 +487,29 @@ local function GetActiveWhisperManagerEditBox()
     return editBox
 end
 
+local function DeactivateBlizzardEditBox(editBox)
+    if not editBox or not editBox.Deactivate then return end
+    if addon:GetWhisperRestrictionReason() then return end
+    if type(InCombatLockdown) == "function" then
+        local ok, inCombat = pcall(InCombatLockdown)
+        if not ok or not addon:IsPlainFalse(inCombat) then
+            -- Never poke Blizzard's protected editbox during combat or when
+            -- combat state cannot be read; our own input focus is handled
+            -- separately on the next frame.
+            return
+        end
+    end
+    if addon.CanChangeAddonFrame and not addon:CanChangeAddonFrame(editBox) then return end
+    pcall(editBox.Deactivate, editBox)
+end
+
 local function hookChatFrameEditBox(editBox)
     if not addon.initialized then return end
     if editBox and not Hooked_ChatFrameEditBoxes[editBox:GetName()] then
-        hooksecurefunc(editBox, "Insert", function(self, theText)
-            if addon:IsSecretValue(theText) or type(theText) ~= "string" or addon:GetWhisperRestrictionReason() then return end
-            local activeEditBox = GetActiveWhisperManagerEditBox()
-            if activeEditBox and activeEditBox ~= self then
-                activeEditBox:Insert(theText)
-                -- ChatFrameUtil.InsertLink moves focus to the chat editbox right
-                -- after Inserting; hand focus back to the WhisperManager input on
-                -- the next frame (after the original call completes).
-                C_Timer.After(0, function()
-                    if activeEditBox and activeEditBox:IsShown() and not addon:GetWhisperRestrictionReason()
-                        and addon:CanChangeAddonFrame(activeEditBox) then
-                        addon:SetEditBoxFocus(activeEditBox)
-                        activeEditBox:SetFocus()
-                    end
-                end)
-            end
-        end)
-
-        hooksecurefunc(editBox, "SetText", function(self, theText)
-            if addon:IsSecretValue(theText) or type(theText) ~= "string" or addon:GetWhisperRestrictionReason() then return end
-            local firstChar = ""
-            if string.len(theText) > 0 then
-                firstChar = string.sub(theText, 1, 1)
-            end
-            local activeEditBox = GetActiveWhisperManagerEditBox()
-            if activeEditBox and activeEditBox ~= self and firstChar ~= "/" then
-                activeEditBox:SetText(theText)
-            end
-        end)
-
+        -- Link insertion is forwarded once by the ChatFrameUtil.InsertLink
+        -- post-hook below. Do not also hook editBox:Insert (double insertion)
+        -- and never mirror SetText, which would overwrite user drafts when
+        -- Blizzard clears or resets its own editbox.
         hooksecurefunc(editBox, "HighlightText", function(self, theStart, theEnd)
             if addon:IsSecretValue(theStart) or addon:IsSecretValue(theEnd)
                 or addon:GetWhisperRestrictionReason() then return end
@@ -535,12 +529,8 @@ end
 -- addon code inside every protected frame execution (unit menus, dropdowns),
 -- tainting the whole path and blocking protected calls like CopyToClipboard.
 local function OnActivateChat(editBox)
-    if editBox and editBox.GetAttribute then
-        local chatType = editBox:GetAttribute("chatType")
-        if not addon:IsSecretValue(chatType) and chatType and chatType ~= "WHISPER" then
-            addon:SetEditBoxFocus(nil)
-        end
-    end
+    -- Blizzard briefly activating its own editbox (e.g. while shifting links or
+    -- handling protected commands) must not drop our tracked input focus.
     hookChatFrameEditBox(editBox)
 end
 
@@ -820,30 +810,27 @@ function addon:SetupHooks()
 
         if type(rawTarget) == "table" then
             local unitToken = ReadTargetField(rawTarget, "unit", "unitToken")
-            if not addon:IsSecretValue(unitToken) and type(unitToken) == "string" and unitToken ~= "" and UnitExists and UnitExists(unitToken) then
-                local unitName, unitRealm = UnitName(unitToken)
-                -- 12.x: UnitName returns secret values for secret units in protected
-                -- content; those cannot be processed by addons.
-                local unitNameSecret = issecretvalue and issecretvalue(unitName) == true
-                local unitRealmSecret = issecretvalue and issecretvalue(unitRealm) == true
-                if not unitNameSecret and unitName and unitName ~= "" then
-                    local realm
-                    if not unitRealmSecret then realm = NormalizeRealm(unitRealm) end
-                    if realm then
-                        return unitName .. "-" .. realm
+            if not addon:IsSecretValue(unitToken) and type(unitToken) == "string" and unitToken ~= "" and type(UnitExists) == "function" then
+                local existsOk, exists = pcall(UnitExists, unitToken)
+                if existsOk and addon:IsPlainTrue(exists) and type(UnitName) == "function" then
+                    local nameOk, unitName, unitRealm = pcall(UnitName, unitToken)
+                    -- 12.x: UnitName returns secret values for secret units in protected
+                    -- content; those cannot be processed by addons.
+                    if nameOk and not addon:IsSecretValue(unitName) and type(unitName) == "string" and unitName ~= "" then
+                        local realm = NormalizeRealm(unitRealm)
+                        if realm then
+                            return unitName .. "-" .. realm
+                        end
+                        return unitName
                     end
-                    return unitName
                 end
             end
 
             local guid = ReadTargetField(rawTarget, "guid", "playerGuid")
-            if not addon:IsSecretValue(guid) and type(guid) == "string" and guid ~= "" and GetPlayerInfoByGUID then
-                local _, _, _, _, _, guidName, guidRealm = GetPlayerInfoByGUID(guid)
-                local guidNameSecret = issecretvalue and issecretvalue(guidName) == true
-                if not guidNameSecret and guidName and guidName ~= "" then
-                    local guidRealmSecret = issecretvalue and issecretvalue(guidRealm) == true
-                    local realm
-                    if not guidRealmSecret then realm = NormalizeRealm(guidRealm) end
+            if not addon:IsSecretValue(guid) and type(guid) == "string" and guid ~= "" and type(GetPlayerInfoByGUID) == "function" then
+                local infoOk, _, _, _, _, _, guidName, guidRealm = pcall(GetPlayerInfoByGUID, guid)
+                if infoOk and not addon:IsSecretValue(guidName) and type(guidName) == "string" and guidName ~= "" then
+                    local realm = NormalizeRealm(guidRealm)
                     if realm then
                         return guidName .. "-" .. realm
                     end
@@ -926,14 +913,8 @@ function addon:SetupHooks()
 
             if opened then
                 local editBox = ChatFrameUtil.ChooseBoxForSend(chatFrame) or ChatFrameUtil.ChooseBoxForSend()
-                if editBox and editBox:IsShown() then
-                    -- NOTE: Use editBox:Deactivate() instead of ChatFrameUtil.DeactivateChat.
-                    -- DeactivateChat writes the global ACTIVE_CHAT_EDIT_BOX (nil), which breaks
-                    -- shift-click link insertion (ChatFrameUtil.InsertLink reads GetActiveWindow
-                    -- and silently fails when the global is nil). The editbox's own Deactivate()
-                    -- just hides/clears it without touching the global.
-                    editBox:Deactivate()
-                end
+                -- Avoid touching Blizzard's protected editbox in combat/restricted paths.
+                DeactivateBlizzardEditBox(editBox)
             end
 
             if opened and addon.IsChatModeEnabled and addon:IsChatModeEnabled() then
@@ -951,7 +932,7 @@ function addon:SetupHooks()
     end
 
     local function HandleOpenChat(text, chatFrame)
-        if addon.__closingWindow or addon:IsSecretValue(text) or addon:GetWhisperRestrictionReason() then
+        if addon:IsSecretValue(text) or addon:GetWhisperRestrictionReason() then
             return
         end
 
@@ -993,7 +974,7 @@ function addon:SetupHooks()
         end
 
         QueueWhisperAction(function()
-            if addon.__closingWindow or addon:GetWhisperRestrictionReason() then
+            if addon:GetWhisperRestrictionReason() then
                 return
             end
 
@@ -1013,10 +994,8 @@ function addon:SetupHooks()
             local opened = false
             pcall(function() opened = addon:OpenConversation(tellTarget) end)
 
-            if opened and editBox:IsShown() then
-                -- NOTE: editBox:Deactivate() (not ChatFrameUtil.DeactivateChat) so the
-                -- global ACTIVE_CHAT_EDIT_BOX stays intact for shift-click link insertion.
-                editBox:Deactivate()
+            if opened then
+                DeactivateBlizzardEditBox(editBox)
             end
 
             if opened and addon.IsChatModeEnabled and addon:IsChatModeEnabled() then
@@ -1078,22 +1057,32 @@ function addon:SetupHooks()
     end
 
     local function ResolveBNetTellTarget(tokenizedName)
+        local function SafeLower(value)
+            if addon:IsSecretValue(value) or type(value) ~= "string" then return nil end
+            if type(strlower) == "function" then return strlower(value) end
+            return value:lower()
+        end
         local function BuildResult(accountInfo)
-            if not accountInfo or addon:IsSecretValue(accountInfo.bnetAccountID)
-                or addon:IsSecretValue(accountInfo.battleTag)
-                or not accountInfo.bnetAccountID or not accountInfo.battleTag then
+            local accountID = addon:GetReadableBNetField(accountInfo, "bnetAccountID")
+            local battleTag = addon:GetReadableBNetField(accountInfo, "battleTag")
+            if accountID == nil or type(battleTag) ~= "string" or battleTag == "" then
                 return nil, nil, nil
             end
-            local key = "bnet_" .. accountInfo.battleTag
+            local key = "bnet_" .. battleTag
             local displayName = addon:GetReadableBNetName(accountInfo)
-            return accountInfo.bnetAccountID, key, displayName
+            return accountID, key, displayName
         end
 
         if type(tokenizedName) == "number" then
-            return BuildResult(C_BattleNet.GetAccountInfoByID(tokenizedName))
+            if not C_BattleNet or type(C_BattleNet.GetAccountInfoByID) ~= "function" then
+                return nil, nil, nil
+            end
+            local ok, accountInfo = pcall(C_BattleNet.GetAccountInfoByID, tokenizedName)
+            if not ok then return nil, nil, nil end
+            return BuildResult(accountInfo)
         end
 
-        if type(tokenizedName) ~= "string" or tokenizedName == "" then
+        if addon:IsSecretValue(tokenizedName) or type(tokenizedName) ~= "string" or tokenizedName == "" then
             return nil, nil, nil
         end
 
@@ -1102,27 +1091,34 @@ function addon:SetupHooks()
             requestedBattleTag = tokenizedName
         end
 
-        local tokenLower = strlower(tokenizedName)
-        local numBNetTotal = BNGetNumFriends() or 0
+        local tokenLower = SafeLower(tokenizedName)
+        if not tokenLower or type(BNGetNumFriends) ~= "function" or not C_BattleNet
+            or type(C_BattleNet.GetFriendAccountInfo) ~= "function" then
+            return nil, nil, nil
+        end
+        local okCount, numBNetTotal = pcall(BNGetNumFriends)
+        numBNetTotal = okCount and type(numBNetTotal) == "number" and numBNetTotal or 0
         for i = 1, numBNetTotal do
-            local accountInfo = C_BattleNet.GetFriendAccountInfo(i)
-            if accountInfo and not addon:IsSecretValue(accountInfo.bnetAccountID)
-                and not addon:IsSecretValue(accountInfo.battleTag)
-                and accountInfo.bnetAccountID and accountInfo.battleTag then
-                if requestedBattleTag and accountInfo.battleTag == requestedBattleTag then
-                    return BuildResult(accountInfo)
-                end
+            local okInfo, accountInfo = pcall(C_BattleNet.GetFriendAccountInfo, i)
+            if okInfo then
+                local accountID = addon:GetReadableBNetField(accountInfo, "bnetAccountID")
+                local battleTag = addon:GetReadableBNetField(accountInfo, "battleTag")
+                if accountID ~= nil and type(battleTag) == "string" and battleTag ~= "" then
+                    if requestedBattleTag and battleTag == requestedBattleTag then
+                        return BuildResult(accountInfo)
+                    end
 
-                local battleTagLower = strlower(accountInfo.battleTag)
-                local battleTagName = accountInfo.battleTag:match("^([^#]+)")
-                local battleTagNameLower = battleTagName and strlower(battleTagName) or nil
-                -- Blizzard's whisper action may use the opaque account-name token as its target.
-                local accountName = accountInfo.accountName
-                local accountNameLower = not addon:IsSecretValue(accountName) and type(accountName) == "string"
-                    and strlower(accountName)
+                    local battleTagLower = SafeLower(battleTag)
+                    local battleTagName = battleTag:match("^([^#]+)")
+                    local battleTagNameLower = SafeLower(battleTagName)
+                    -- Blizzard's whisper action may use the opaque account-name token as its target.
+                    local accountName = addon:GetReadableBNetField(accountInfo, "accountName")
+                    local accountNameLower = SafeLower(accountName)
 
-                if tokenLower == battleTagLower or tokenLower == battleTagNameLower or tokenLower == accountNameLower then
-                    return BuildResult(accountInfo)
+                    if tokenLower == battleTagLower or tokenLower == battleTagNameLower
+                        or (accountNameLower and tokenLower == accountNameLower) then
+                        return BuildResult(accountInfo)
+                    end
                 end
             end
         end
@@ -1164,11 +1160,7 @@ function addon:SetupHooks()
             if not opened then return end
 
             local editBox = ChatFrameUtil.ChooseBoxForSend()
-            if editBox and editBox:IsShown() then
-                -- NOTE: editBox:Deactivate() (not ChatFrameUtil.DeactivateChat) so the
-                -- global ACTIVE_CHAT_EDIT_BOX stays intact for shift-click link insertion.
-                editBox:Deactivate()
-            end
+            DeactivateBlizzardEditBox(editBox)
 
             if opened and addon.IsChatModeEnabled and addon:IsChatModeEnabled() then
                 C_Timer.After(0, function()
@@ -1236,14 +1228,10 @@ function addon:RegisterCoreEvents()
         if event == "ADDON_LOADED" then
             local addonName = ...
             if addonName == addon._tocName or addonName == "WhisperManager" then
-                if addon.debugEnabled then
-                    DEFAULT_CHAT_FRAME:AddMessage("|cff00ff00WhisperManager:|r Loaded successfully!")
-                end
+                addon:DebugMessage("Loaded successfully!")
                 addon:Initialize()
             elseif addon.initialized and (addonName == "totalRP3" or addonName == "TotalRP3") then
-                if addon.debugEnabled then
-                    DEFAULT_CHAT_FRAME:AddMessage("|cff00ff00WhisperManager:|r TotalRP3 detected, setting up integration...")
-                end
+                addon:DebugMessage("TotalRP3 detected, setting up integration...")
                 addon:InitializeTRP3Integration()
             end
         elseif event == "PLAYER_ENTERING_WORLD" then
@@ -1259,6 +1247,9 @@ function addon:RegisterCoreEvents()
             -- Register Chat Events (now in Chat.lua)
             if addon.RegisterChatEvents then
                 addon:RegisterChatEvents()
+            end
+            if addon.CheckRuntimeRestrictions then
+                addon:CheckRuntimeRestrictions()
             end
 
             addon:RunHistoryRetentionCleanup(true)
